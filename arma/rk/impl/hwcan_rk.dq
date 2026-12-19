@@ -4,7 +4,13 @@ use ^/core/pre/hwcan_pre  reexport
 
 object OHwCan_impl(OHwCan_pre):
 
-	regs : ^CAN_REG
+    regs : ^CAN_REG = nil
+
+    filtercnt : uint = 0
+
+    timestamp_last : uint32 = 0
+    timestamp_bits : uint16 = 0
+    timestamp_fraction : uint32 = 0
 
     func HwInit(adevnum : int) -> bool ..
 
@@ -31,76 +37,292 @@ implementation
 
 
 use ./rk_utils
+use ./hwclkcnt_rk
+
+// Use the crystal directly, independent of Linux PLL settings.
+const CAN_TQ_CLOCK : uint32 = 12000000  // = 24 MHz / 2 ("/2": fixed internal prescaler)
 
 func OHwCan_impl.HwInit(adevnum : int) -> bool:
     use *
-    var tmp : uint32
-
-    devnum = adevnum
     initialized = false
+    devnum = adevnum
     regs = nil
-
-    if 0 == devnum:
+    if devnum == 0:
         map_hw_addr(CAN0_BASE, SizeOf(CAN_REG), ^pointer(%regs))
-        //cru_reg_set_field(0x82C, 4, 1, 0)  // sclk_uart0_src gate disable
-        //cru_reg_set_field(0x82C, 9, 1, 0)  // pclk_uart0 gate disable
-    elif 1 == devnum:
+    elif devnum == 1:
         map_hw_addr(CAN1_BASE, SizeOf(CAN_REG), ^pointer(%regs))
-        //cru_reg_set_field(0x82C, 5, 1, 0)  // sclk_uart1_src gate disable
-        //cru_reg_set_field(0x82C, 10, 1, 0)  // pclk_uart1 gate disable
-    else:
+    endif
+    if regs == nil:
         return false
     endif
 
-    // ...
+    var shift : uint = 4 + 2 * devnum
+    cru_reg_set_field(CRU_SOFTRST_CON13_OFFSET, shift, 2, 3)  // assert hresetn_can0 + resetn_can0 or hresetn_can1 + resetn_can1
+    if devnum == 0:
+        cru_reg_set_field(CRU_CLKSEL_CON35_OFFSET, 6, 8, 0)   // clk_can0_sel = xin_osc0_func, clk_can0_div = 0 (divide by 1)
+    else:
+        cru_reg_set_field(CRU_CLKSEL_CON36_OFFSET, 0, 8, 0)   // clk_can1_sel = xin_osc0_func, clk_can1_div = 0 (divide by 1)
+    endif
+    cru_reg_set_field(CRU_GATE_CON13_OFFSET, shift, 2, 0)     // pclk_can0 + clk_can0 or pclk_can1 + clk_can1 gate disable
+    cru_reg_set_field(CRU_SOFTRST_CON13_OFFSET, shift, 2, 0)  // release hresetn_can0 + resetn_can0 or hresetn_can1 + resetn_can1
 
-    return false
+    regs.INT_MASK = 0xFFFFF
+    regs.MODE = 0
+    regs.STR_CTL = 1 << CAN_STR_CTL_ISM_SEL_SHIFT  // internal SRAM, four words per frame
+    regs.AUTO_RETX_CFG = CAN_AUTO_RETX_CFG_AUTO_RETX_MODE_MASK
+
+    timestamp_last = 0
+    timestamp_bits = 0
+    timestamp_fraction = 0
+    var requested : uint32 = speed
+    speed = 0
+    SetSpeed(requested)
+    return speed <> 0
 endfunc
 
 func OHwCan_impl.HandleTx():
-
+    use *
+    if not initialized or not HasTxMessage():
+        return
+    endif
+    // Use only TX0 to preserve ordering, including during automatic retries.
+    if regs.CMD & CAN_CMD_TX0_REQ_MASK <> 0  or not Enabled():
+        return
+    endif
+    var msg : SCanMsg = {}
+    if not TryGetTxMessage(msg):
+        return
+    endif
+    if msg.len > 8:
+        ++lost_tx_msg_cnt
+        return
+    endif
+    var info : uint32 = msg.len
+    if msg.cobid & HWCAN_RTR_FLAG <> 0:
+        info |= CAN_FD_TXFRAMEINFO_TX_RTR_MASK
+    endif
+    regs.FD_TXID = msg.cobid & 0x7FF
+    regs.FD_TXFRAMEINFO = info
+    regs.FD_TXDATA[0] = ^uint32(%msg.data[0])^
+    regs.FD_TXDATA[1] = ^uint32(%msg.data[4])^
+    regs.CMD = CAN_CMD_TX0_REQ_MASK
+    ++tx_msg_counter
 endfunc
 
 func OHwCan_impl.HandleRx():
+    use *
+    if not initialized:
+        return
+    endif
+    // Snapshot complete records, so a busy bus cannot monopolize the caller.
+    var words : uint = (regs.STR_STATE & CAN_STR_STATE_INTM_LEFT_CNT_MASK) >> CAN_STR_STATE_INTM_LEFT_CNT_SHIFT
+    while words >= 4:
+        words -= 4
+        var msg : SCanMsg = {}
+        var info : uint32 = regs.RX_FIFO_RDATA
+        msg.cobid = regs.RX_FIFO_RDATA & 0x7FF
+        ^uint32(%msg.data[0])^ = regs.RX_FIFO_RDATA
+        ^uint32(%msg.data[4])^ = regs.RX_FIFO_RDATA
 
+        // Always consume all four words, even for short or unsupported frames.
+        if info & (CAN_FD_RXFRAMEINFO_RXFRAME_FORMAT_MASK | CAN_FD_RXFRAMEINFO_RX_FDF_MASK) <> 0:
+            continue
+        endif
+        if info & CAN_FD_RXFRAMEINFO_RX_RTR_MASK <> 0:
+            msg.cobid |= HWCAN_RTR_FLAG
+        endif
+        msg.len = (info >> CAN_FD_RXFRAMEINFO_RXDATA_LENGTH_SHIFT) & 15
+        if msg.len > 8:
+            msg.len = 8
+        endif
+        if raw_timestamp:
+            msg.timestamp = TimeStampCounter()
+        else:
+            msg.timestamp = ClockCnt()
+        endif
+        ++rx_msg_counter
+        OnRxMessage(msg)
+    endwhile
 endfunc
 
 func OHwCan_impl.SetSpeed(aspeed : uint32):
+    use *
+    // Find the smallest prescaler giving an exact bitrate and legal segments.
+    if regs == nil  or aspeed == 0  or aspeed > 1000000:
+        return
+    endif
+    var clocks : uint32 = CAN_TQ_CLOCK div aspeed
+    if clocks * aspeed <> CAN_TQ_CLOCK:
+        return
+    endif
+    var sample : uint32 = smp_01_percent
+    if sample < HWCAN_SMP_01_PERCENT_MIN:
+        sample = HWCAN_SMP_01_PERCENT_MIN
+    endif
+    if sample > HWCAN_SMP_01_PERCENT_MAX:
+        sample = HWCAN_SMP_01_PERCENT_MAX
+    endif
+    for prescaler : uint32 = 1 count 256:
+        var tq : uint32 = clocks div prescaler
+        if tq < 4:
+            return
+        endif
+        if tq > 385 or tq * prescaler <> clocks:
+            continue
+        endif
+        var seg2 : uint32 = (tq * (1000 - sample) + 500) div 1000
+        if seg2 < 1:
+            seg2 = 1
+        endif
+        var seg1 : uint32 = tq - 1 - seg2
+        if seg1 > 256 or seg2 > 128:
+            continue
+        endif
+        var sjw : uint32 = (tq * rjw_01_percent + 500) div 1000
+        if sjw < 1:
+            sjw = 1
+        endif
+        if sjw > seg2:
+            sjw = seg2
+        endif
 
+        var running : bool = Enabled()
+        if running:
+            Disable()
+        endif
+        regs.FD_NOMINAL_BITTIMING = ((sjw - 1) << 24) | ((prescaler - 1) << 16) | ((seg2 - 1) << 8) | (seg1 - 1)
+        speed = aspeed
+        canbitcpuclocks = SystemCoreClock div speed
+        if running:
+            Enable()
+        endif
+        return
+    endfor
 endfunc
 
+// Configure the five acceptance mask pairs while the controller is stopped.
 func OHwCan_impl.AcceptListClear():
-
+    filtercnt = 0
+    if regs <> nil:
+        regs.ATF_CTL = 0x3FF  // disable all acceptance filters
+    endif
 endfunc
 
 func OHwCan_impl.AcceptAdd(cobid : uint16, amask : uint16):
+    use *
+    if regs == nil or filtercnt >= 5:
+        return
+    endif
 
+    // Rockchip mask bits mean "ignore". Match the Linux rk3576_canfd
+    // configuration for AcceptAdd(0, 0): ID 0, mask 0x7FFF, ATF_CTL 0.
+    var id : uint32 = cobid & amask & 0x7FF
+    var mask : uint32 = 0x7FFF xor (amask & 0x7FF)
+    if amask & HWCAN_RTR_FLAG <> 0:
+        id |= CAN_ATF0_RTR_EN_MASK
+        if cobid & HWCAN_RTR_FLAG <> 0:
+            id |= CAN_ATF0_RTR_MASK
+        endif
+    endif
+
+    // All five pairs are active. Duplicate the first rule in unused slots
+    // so they cannot admit additional IDs.
+    var count_pairs : uint = 1
+    if filtercnt == 0:
+        count_pairs = 5
+    endif
+    for i : uint = filtercnt count count_pairs:
+        regs.ATF[i] = id
+        regs.ATFM[i] = mask
+    endfor
+    regs.ATF_CTL = 0
+    ++filtercnt
 endfunc
 
 func OHwCan_impl.IsBusOff() -> bool:
-    return false
+    use *
+    return regs.STATE & CAN_STATE_BUS_OFF_STATE_MASK <> 0
 endfunc
 
 func OHwCan_impl.IsWarning() -> bool:
-    return false
+    use *
+    return regs.STATE & CAN_STATE_ERROR_WARNING_STATE_MASK <> 0
 endfunc
 
 func OHwCan_impl.Enable():
-
+    use *
+    if not initialized:
+        return
+    endif
+    var mode : uint32 = CAN_MODE_AUTO_BUS_ON_MASK
+    if silent_monitor_mode:
+        mode |= CAN_MODE_SILENT_MODE_MASK
+    endif
+    if loopback_mode:
+        mode |= CAN_MODE_LBACK_MODE_MASK | CAN_MODE_SELF_TEST_MASK
+    endif
+    if receive_own or loopback_mode:
+        mode |= CAN_MODE_RXSTX_MODE_MASK
+    endif
+    regs.MODE = mode
+    regs.MODE = mode | CAN_MODE_WORK_MODE_MASK
 endfunc
 
 func OHwCan_impl.Disable():
-
+    regs.MODE = 0
 endfunc
 
 func OHwCan_impl.Enabled() -> bool:
-    return false
+    use *
+    return regs.MODE & CAN_MODE_WORK_MODE_MASK <> 0
 endfunc
 
 func OHwCan_impl.TimeStampCounter() -> uint16:
-    return 0
+    use *
+    // RK3506 FIFO has no timestamp word. Convert the polling time to bit times.
+    // Accumulate deltas across ClockCnt wrap and retain fractional bit times.
+    var now : uint32 = ClockCnt()
+    var elapsed : uint32 = now - timestamp_last
+    timestamp_last = now
+    var scaled : uint64 = uint64(elapsed) * speed + timestamp_fraction
+    var bits   : uint32 = scaled div SystemCoreClock
+    timestamp_fraction = scaled - uint64(bits) * SystemCoreClock
+    timestamp_bits     = timestamp_bits + bits
+    return timestamp_bits
 endfunc
 
 func OHwCan_impl.UpdateErrorCounters():
+    use *
+    if not initialized:
+        return
+    endif
+    var state : uint32 = regs.STATE
+    acterr_busoff  = state & CAN_STATE_BUS_OFF_STATE_MASK <> 0
+    acterr_warning = state & CAN_STATE_ERROR_WARNING_STATE_MASK <> 0
+    acterr_rx = regs.RXERRORCNT
+    var tec : uint32 = regs.TXERRORCNT
+    if tec > 255:
+        tec = 255
+    endif
+    acterr_tx = tec
 
+    var pending : uint32 = regs.INT
+    if pending == 0:
+        return
+    endif
+    if pending & CAN_INT_RXSTR_OVERFLOW_INT_MASK <> 0:
+        ++lost_rx_msg_cnt
+    endif
+    if pending & CAN_INT_ERROR_INT_MASK <> 0:
+        ++bus_error_count
+        var err : uint32 = (regs.ERROR_CODE >> CAN_ERROR_CODE_ERROR_TYPE_SHIFT) & 7
+        // Hardware reports a single bit-error type without polarity.
+        if   err == 0: ++errcnt_bit0
+        elif err == 1: ++errcnt_stuff
+        elif err == 2: ++errcnt_form
+        elif err == 3: ++errcnt_ack
+        elif err == 4: ++errcnt_crc
+        endif
+    endif
+    regs.INT = pending  // write one to clear after sampling ERROR_CODE
 endfunc
