@@ -1,0 +1,106 @@
+
+use ^/platform
+use ^/core/pre/hwcan_pre  reexport
+
+object OHwCan_impl(OHwCan_pre):
+
+	regs : ^CAN_REG
+
+    func HwInit(adevnum : int) -> bool ..
+
+    func HandleTx() ..
+    func HandleRx() ..
+
+    func SetSpeed(aspeed : uint32) ..
+    func AcceptListClear() ..
+    func AcceptAdd(cobid : uint16, amask : uint16) ..
+
+    func IsBusOff() -> bool ..
+    func IsWarning() -> bool ..
+
+    func Enable() ..
+    func Disable() ..
+    func Enabled() -> bool ..
+
+    func TimeStampCounter() -> uint16 ..
+    func UpdateErrorCounters() ..
+endobject
+
+
+implementation
+
+
+use ./rk_utils
+
+func OHwCan_impl.HwInit(adevnum : int) -> bool:
+    use *
+    var tmp : uint32
+
+    devnum = adevnum
+    initialized = false
+    regs = nil
+
+    if 0 == devnum:
+        map_hw_addr(CAN0_BASE, SizeOf(CAN_REG), ^pointer(%regs))
+        //cru_reg_set_field(0x82C, 4, 1, 0)  // sclk_uart0_src gate disable
+        //cru_reg_set_field(0x82C, 9, 1, 0)  // pclk_uart0 gate disable
+    elif 1 == devnum:
+        map_hw_addr(CAN1_BASE, SizeOf(CAN_REG), ^pointer(%regs))
+        //cru_reg_set_field(0x82C, 5, 1, 0)  // sclk_uart1_src gate disable
+        //cru_reg_set_field(0x82C, 10, 1, 0)  // pclk_uart1 gate disable
+    else:
+        return false
+    endif
+
+    // ...
+
+    return false
+endfunc
+
+func OHwCan_impl.HandleTx():
+
+endfunc
+
+func OHwCan_impl.HandleRx():
+
+endfunc
+
+func OHwCan_impl.SetSpeed(aspeed : uint32):
+
+endfunc
+
+func OHwCan_impl.AcceptListClear():
+
+endfunc
+
+func OHwCan_impl.AcceptAdd(cobid : uint16, amask : uint16):
+
+endfunc
+
+func OHwCan_impl.IsBusOff() -> bool:
+    return false
+endfunc
+
+func OHwCan_impl.IsWarning() -> bool:
+    return false
+endfunc
+
+func OHwCan_impl.Enable():
+
+endfunc
+
+func OHwCan_impl.Disable():
+
+endfunc
+
+func OHwCan_impl.Enabled() -> bool:
+    return false
+endfunc
+
+func OHwCan_impl.TimeStampCounter() -> uint16:
+    return 0
+endfunc
+
+func OHwCan_impl.UpdateErrorCounters():
+
+endfunc

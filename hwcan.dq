@@ -1,0 +1,78 @@
+use ^/platform
+
+#ifdef HWCAN_IMPL
+    use {HWCAN_IMPL}   reexport
+#else
+    use ^/core/noimpl/hwcan_noimpl  reexport
+#endif
+
+object OHwCan(OHwCan_impl):
+
+    func Init(adevnum : int, arxbuf : ^SCanMsg, arxcnt : uint16, atxbuf : ^SCanMsg, atxcnt : uint16) -> bool ..
+
+    func TryRecvMessage(msg : ref SCanMsg) -> bool ..
+
+    func StartSendMessage(msg : ref SCanMsg)  [[overload]] ..
+    func StartSendMessage(cobid : uint16, srcptr : pointer, len : uint)  [[overload]] ..
+
+endobject
+
+var hwcan_instance : [HWCAN_MAX_INSTANCE] OHwCan  // all member initialized to nil
+
+
+implementation
+
+
+func OHwCan.Init(adevnum : int, arxbuf : ^SCanMsg, arxcnt : uint16, atxbuf : ^SCanMsg, atxcnt : uint16) -> bool:
+    use *
+    initialized = false
+
+    if arxbuf == nil  or arxcnt == 0  or atxbuf == nil  or atxcnt == 0:
+        return false
+    endif
+
+    instance_id = adevnum  // by default it is same as device number
+    // the device driver should correct this to an always 0 based index
+
+    InitMsgBuffers(arxbuf, arxcnt, atxbuf, atxcnt)
+
+    if not HwInit(adevnum):
+        return false
+    endif
+
+    hwcan_instance[instance_id] = self
+    canbitcpuclocks = SystemCoreClock div speed
+
+    AcceptListClear()
+
+    // but do not enable, because the filter list is empty.
+    // It can be enabled only after the Acceptance list configuration
+
+    initialized = true
+    return true
+endfunc
+
+func OHwCan.TryRecvMessage(msg : ref SCanMsg) -> bool:
+    HandleRx()
+    return TryGetRxMessage(msg)
+endfunc
+
+func OHwCan.StartSendMessage(msg : ref SCanMsg)  [[overload]]:
+    AddTxMessage(msg)
+    HandleTx()  // try to send it
+endfunc
+
+func OHwCan.StartSendMessage(cobid : uint16, srcptr : pointer, len : uint)  [[overload]]:
+    var msg : SCanMsg
+    msg.cobid = cobid
+    msg.len   = len
+    var src       : ^byte = ^byte(srcptr)
+    var src_end   : ^byte = src + len
+    var dst       : ^byte = %msg.data[0]
+    while src < src_end:
+        dst^ = src^
+        ++dst
+        ++src
+    endwhile
+    StartSendMessage(msg)
+endfunc

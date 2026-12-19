@@ -1,0 +1,25 @@
+
+use ^/core/pre/hwcan_pre  reexport
+
+object OHwCan_impl(OHwCan_pre):
+public  // mandatory
+    func HwInit(adevnum : int) -> bool:  return false;  endfunc
+
+    func HandleTx():  endfunc
+    func HandleRx():  endfunc
+
+    func SetSpeed(aspeed : uint32):  endfunc
+    func AcceptListClear(): endfunc
+    func AcceptAdd(cobid : uint16, amask : uint16):  endfunc
+
+    func IsBusOff() -> bool:    return false;  endfunc
+    func IsWarning() -> bool:   return false;  endfunc
+
+    func Enable():   endfunc
+    func Disable():  endfunc
+    func Enabled() -> bool:  return false;  endfunc
+
+    func TimeStampCounter() -> uint16:  return 0;  endfunc
+    func UpdateErrorCounters():  endfunc
+endobject
+

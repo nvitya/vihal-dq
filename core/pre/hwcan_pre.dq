@@ -1,0 +1,206 @@
+
+const HWCAN_MAX_INSTANCE : uint = 4  // for instance pointer storage (irq handling helper)
+
+const HWCAN_RTR_FLAG : uint = 0x8000  // or-ed to the COBID field
+
+const HWCAN_SMP_01_PERCENT_MIN : uint = 600
+const HWCAN_SMP_01_PERCENT_MAX : uint = 950
+const HWCAN_RJW_01_PERCENT_MAX : uint = 300
+
+struct SCanMsg:  // 16 Bytes
+    cobid            : uint16
+    _reserved0       : byte
+    len              : byte
+    timestamp        : uint32  // in CPU clocks
+    data             : [8] byte
+endstruct
+
+object OHwCan_pre:
+public
+    // settings
+    initialized      : bool = false
+    speed            : uint = 1000000  // 1 MBit/s by default
+    devnum           : int  = -1  // 1 or 0 based index according the manufacturer specification
+    instance_id      : byte = 0   // always 0 based device index
+
+    silent_monitor_mode : bool = false
+    loopback_mode       : bool = false
+    raw_timestamp       : bool = false  // true: u32 timestamp = original u16 timestamp (can bit time counter)
+    receive_own         : bool = false
+    smp_01_percent      : uint16 = 875  // Sampling point position in 0.1% of the whole bit time (87.5 % by default)
+    // min: 600, max: 950
+    rjw_01_percent      : uint16 = 125  // Resinchronisation Jump Width in 0.1% of the whole bit time (12.5 % by default)
+    // min: 0 (=smallest possible), max: 300
+
+    acterr_tx        : byte = 0
+    acterr_rx        : byte = 0
+    acterr_busoff    : bool = false
+    acterr_warning   : bool = false
+
+    canbitcpuclocks  : uint = 0
+
+    bus_error_count  : uint = 0
+
+    errcnt_stuff     : uint32 = 0
+    errcnt_form      : uint32 = 0
+    errcnt_ack       : uint32 = 0
+    errcnt_crc       : uint32 = 0
+    errcnt_bit0      : uint32 = 0
+    errcnt_bit1      : uint32 = 0
+public
+    // software queues
+    rxmsgbuf         : ^SCanMsg = nil
+    txmsgbuf         : ^SCanMsg = nil
+    rxmb_count       : uint16 = 0
+    txmb_count       : uint16 = 0
+
+    rxmb_idx_wr      : [[volatile]] uint16 = 0
+    rxmb_idx_rd      : [[volatile]] uint16 = 0
+
+    txmb_idx_wr      : [[volatile]] uint16 = 0
+    txmb_idx_rd      : [[volatile]] uint16 = 0
+
+    lost_rx_msg_cnt  : uint32 = 0
+    lost_tx_msg_cnt  : uint32 = 0
+
+    rx_msg_counter   : uint32 = 0
+    tx_msg_counter   : uint32 = 0
+
+    func InitMsgBuffers(arxbuf : ^SCanMsg, arxcnt : uint16, atxbuf : ^SCanMsg, atxcnt : uint16) ..
+
+    func TryGetRxMessage(amsg : ref SCanMsg) -> bool ..
+    func AddRxMessage(amsg : ref SCanMsg) ..
+
+    func TryGetTxMessage(amsg : ref SCanMsg) -> bool ..
+    func AddTxMessage(amsg : ref SCanMsg) ..
+
+    func HasTxMessage() -> bool:
+        return (txmb_idx_rd <> txmb_idx_wr)
+    endfunc
+
+public
+
+    func OnRxMessage(amsg : ref SCanMsg) [[virtual]] ..
+
+endobject
+
+
+implementation
+
+
+func OHwCan_pre.InitMsgBuffers(arxbuf : ^SCanMsg, arxcnt : uint16, atxbuf : ^SCanMsg, atxcnt : uint16):
+    rxmsgbuf = arxbuf
+    rxmb_count = arxcnt
+    rxmb_idx_rd = 0
+    rxmb_idx_wr = 0
+
+    txmsgbuf = atxbuf
+    txmb_count = atxcnt
+    txmb_idx_rd = 0
+    txmb_idx_wr = 0
+endfunc
+
+func OHwCan_pre.TryGetRxMessage(amsg : ref SCanMsg) -> bool:
+    if rxmb_idx_rd <> rxmb_idx_wr:
+        amsg = rxmsgbuf[rxmb_idx_rd]^
+
+      #ifdef HWCAN_TRACE_RX_TX
+        var i : int
+        TRACE("CAN%i Recv: COBID=%03X, LEN=%i, DATA=", devnum, amsg.cobid, amsg.len)
+        var i : int = 0
+        while i < amsg.len:
+            TRACE(" %02X", amsg.data[i])
+            ++i
+        endwhile
+        TRACE("\r\n")
+      #endif
+
+        ++rxmb_idx_rd
+        if rxmb_idx_rd >= rxmb_count:
+            rxmb_idx_rd = 0
+        endif
+        return true
+    else:
+        return false
+    endif
+endfunc
+
+func OHwCan_pre.AddRxMessage(amsg : ref SCanMsg):
+    rxmsgbuf[rxmb_idx_wr]^ = amsg
+    ++rxmb_idx_wr
+    if rxmb_idx_wr >= rxmb_count:
+        rxmb_idx_wr = 0
+    endif
+
+    if rxmb_idx_wr == rxmb_idx_rd:  // buffer full !
+        // TRACE("CAN%i Rx Buffer Full!\r\n", devnum);
+        ++lost_rx_msg_cnt
+        // remove the oldest
+        ++rxmb_idx_rd
+        if rxmb_idx_rd >= rxmb_count:
+            rxmb_idx_rd = 0
+        endif
+    endif
+endfunc
+
+#warning "Solve multi-context send/receive (disabling interrupts)"
+
+func OHwCan_pre.TryGetTxMessage(amsg : ref SCanMsg) -> bool:
+    // disabling interrupts are necessary because it might be called from idle and interrupt context
+    //var pm : uint = mcu_interrupts_save_and_disable()
+
+    if txmb_idx_rd <> txmb_idx_wr:
+        amsg = txmsgbuf[txmb_idx_rd]^
+        ++txmb_idx_rd
+        if txmb_idx_rd >= txmb_count:
+            txmb_idx_rd = 0
+        endif
+        //mcu_interrupts_restore(pm)  // restore interrupt disable status
+        return true
+    else:
+        //mcu_interrupts_restore(pm)  // restore interrupt disable status
+        return false
+    endif
+endfunc
+
+func OHwCan_pre.AddTxMessage(amsg : ref SCanMsg):
+    #ifdef HWCAN_TRACE_RX_TX
+    var i : int
+    TRACE("CAN%i Send: COBID=%03X, LEN=%i, DATA=", devnum, amsg.cobid, amsg.len)
+    var i : int = 0
+    while i < amsg.len:
+        TRACE(" %02X", amsg.data[i])
+        ++i
+    endwhile
+    TRACE("\r\n")
+    #endif
+
+    // disabling interrupts are necessary because it might be called from idle and interrupt context
+
+    //var pm : uint = mcu_interrupts_save_and_disable()
+
+    txmsgbuf[txmb_idx_wr]^ = amsg
+    ++txmb_idx_wr
+    if txmb_idx_wr >= txmb_count:
+        txmb_idx_wr = 0
+    endif
+
+    if txmb_idx_wr == txmb_idx_rd:  // buffer full !
+        // TRACE("CAN%i Tx Buffer Full!\r\n", devnum);
+
+        ++lost_tx_msg_cnt
+        // remove the oldest
+        ++txmb_idx_rd
+        if txmb_idx_rd >= txmb_count:
+            txmb_idx_rd = 0
+        endif
+    endif
+
+    //mcu_interrupts_restore(pm)  // restore interrupt disable status
+endfunc
+
+func OHwCan_pre.OnRxMessage(amsg : ref SCanMsg) [[virtual]]:  // should be called from HandleRx()
+    // can be overridden to process high priority messages,
+    // normally we put the incoming messages into the software queue
+    AddRxMessage(amsg)
+endfunc
