@@ -85,6 +85,14 @@ func OHwCan_impl.HandleTx():
     if not initialized or not HasTxMessage():
         return
     endif
+    // Discard requests made while listening so they cannot be sent later.
+    if silent_monitor_mode or regs.MODE & CAN_MODE_SILENT_MODE_MASK <> 0:
+        var discarded : SCanMsg = {}
+        while TryGetTxMessage(discarded):
+            ++lost_tx_msg_cnt
+        endwhile
+        return
+    endif
     // Use only TX0 to preserve ordering, including during automatic retries.
     if regs.CMD & CAN_CMD_TX0_REQ_MASK <> 0  or not Enabled():
         return
@@ -257,12 +265,15 @@ func OHwCan_impl.Enable():
     var mode : uint32 = CAN_MODE_AUTO_BUS_ON_MASK
     if silent_monitor_mode:
         mode |= CAN_MODE_SILENT_MODE_MASK
-    endif
-    if loopback_mode:
-        mode |= CAN_MODE_LBACK_MODE_MASK | CAN_MODE_SELF_TEST_MASK
-    endif
-    if receive_own or loopback_mode:
-        mode |= CAN_MODE_RXSTX_MODE_MASK
+        regs.ERROR_MASK = CAN_ERROR_MASK_ACK_ERROR_MASK
+    else:
+        regs.ERROR_MASK = 0
+        if loopback_mode:
+            mode |= CAN_MODE_LBACK_MODE_MASK | CAN_MODE_SELF_TEST_MASK
+        endif
+        if receive_own or loopback_mode:
+            mode |= CAN_MODE_RXSTX_MODE_MASK
+        endif
     endif
     regs.MODE = mode
     regs.MODE = mode | CAN_MODE_WORK_MODE_MASK
