@@ -1,7 +1,18 @@
 
 object OHwPwmChannel_pre:
-public
-    devnum           : int = -1
+public  // utility
+    devnum           : uint8 = 0
+    chnum            : uint8 = 0
+    outnum           : uint8 = 0  // 0 = A, 1 = B
+
     initialized      : bool = false
 
+public  // parameters
+    frequency        : uint32 = 10000
+    inverted         : bool = false
+
+public
+    periodclocks     : uint32 = 0
+    cpu_clock_shifts : uint32 = 0
 endobject
+

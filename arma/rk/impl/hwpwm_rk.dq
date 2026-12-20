@@ -4,5 +4,123 @@ use ^/platform
 use ^/core/pre/hwpwm_pre  reexport
 
 object OHwPwmChannel_impl(OHwPwmChannel_pre):
+public
+    regs             : ^PWM_REG = nil
+    base_speed       : uint32 = 0
+    on_clocks        : uint32 = 0
+    chenabled        : bool = false
+    clk_src          : uint8 = 0  // 0 = pwm clk (93.75 MHz), 1 = osc (24 MHz)
+
+    func Init(adevnum : int, achnum : int) -> bool ..
+
+    func SetOnClocks(aclocks : uint32) ..
+    func GetOnClocks() -> uint32:
+        return on_clocks
+    endfunc
+    func Enable() ..
+    func Disable() ..
+    func Enabled() -> bool:
+        return regs.ENABLE & 1 <> 0
+    endfunc
+
+    func SetFrequency(afrequency : uint32) ..
 
 endobject
+
+
+implementation
+
+
+use ./rk_utils
+
+func OHwPwmChannel_impl.Init(adevnum : int, achnum : int) -> bool:
+    use *
+    var tmp : uint32
+
+    initialized = false
+
+    devnum = adevnum
+    chnum  = achnum & 7
+    outnum = chnum
+
+    if 0 == devnum:
+        map_hw_addr(PWM0_BASE + 0x1000 * chnum, SizeOf(PWM_REG), ^pointer(%regs))
+        cru_pmu_reg_set_field(0x800, 15, 1, 0)  // pclk_pwm0
+        cru_pmu_reg_set_field(0x804, 0, 1, 0)   // clk_pwm0
+    elif 1 == devnum:
+        map_hw_addr(PWM1_BASE + 0x1000 * chnum, SizeOf(PWM_REG), ^pointer(%regs))
+        cru_reg_set_field(0x830, 4, 6, 0x38)  // enable clk_pwm1 + pclk_pwm1 + osc_pwm1
+    else:
+        regs = nil
+    endif
+
+    if regs == nil:
+        return false
+    endif
+
+    Disable()  // disable first otherwise the settings sill be ineffective
+
+    if 1 == clk_src:
+        base_speed = 24000000
+    else:
+        // GPLL speed = 1500 MHz
+        base_speed = 93750000  // probably GPLL / 16
+    endif
+
+    regs.CLK_CTRL = (0
+        | (0xFFFF << 16) // write bits
+        | (0 << 15) // clk_global_sel: 0 = left_alignedpositive
+        | (clk_src << 13) // clk_src_sel: 0 = clk_pwm, 1 = osc,
+        | (0 << 4) // sclale(9): /2
+        | (0 << 0) // prescale(3)
+        )
+
+    tmp = (0
+        | (0x003F << 16) // write bits
+        | (1 << 5) // aligned_mode_valid
+        | (0 << 4) // output_mode: 0 = left_aligned
+        | (0 << 3) // inactive_pol: 1 = positive
+        | (0 << 2) // duty_pol: 1 = positive
+        | (1 << 0) // pwm_mode(2): 1 = continuous
+        )
+    if not inverted:
+        tmp |= (1 << 2)
+    else:
+        tmp |= (1 << 3)
+    endif
+    regs.CTRL = tmp
+
+    SetFrequency(frequency)
+    SetOnClocks(0)
+
+    initialized = true
+    return true
+endfunc
+
+func OHwPwmChannel_impl.SetFrequency(afrequency : uint32):
+    frequency = afrequency
+    periodclocks = base_speed div frequency
+    regs.PERIOD = periodclocks
+    if chenabled:
+        regs.ENABLE = ((1 << 18) | (1 << 2))  // PWM_CTL_ENABLE
+    endif
+endfunc
+
+func OHwPwmChannel_impl.SetOnClocks(aclocks : uint32):
+    on_clocks = aclocks
+    regs.DUTY = aclocks
+    if chenabled:
+        regs.ENABLE = ((1 << 18) | (1 << 2))  // PWM_CTL_ENABLE
+    endif
+endfunc
+
+func OHwPwmChannel_impl.Enable():
+    regs.ENABLE = 0x00030003
+    chenabled = true
+endfunc
+
+func OHwPwmChannel_impl.Disable():
+    regs.ENABLE = 0x00030000
+    chenabled = false
+endfunc
+
