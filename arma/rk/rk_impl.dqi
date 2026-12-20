@@ -8,6 +8,7 @@ const HWPINS_IMPL   : rostr = "\{HWIMPL_ROOT}/hwpins_rk"
 const HWUART_IMPL   : rostr = "\{HWIMPL_ROOT}/hwuart_rk"
 const HWSPI_IMPL    : rostr = "\{HWIMPL_ROOT}/hwspi_rk"
 const HWCAN_IMPL    : rostr = "\{HWIMPL_ROOT}/hwcan_rk"
+const HWPWM_IMPL    : rostr = "\{HWIMPL_ROOT}/hwpwm_rk"
 
 // warning this supports ARM_A and ARM_M too !
 #ifdef ARM_A

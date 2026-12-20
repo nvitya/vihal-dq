@@ -1,0 +1,8 @@
+// pwm implementation for RK
+
+use ^/platform
+use ^/core/pre/hwpwm_pre  reexport
+
+object OHwPwmChannel_impl(OHwPwmChannel_pre):
+
+endobject

@@ -1,0 +1,13 @@
+use ^/platform
+
+#ifdef HWPWM_IMPL
+    use {HWPWM_IMPL}   reexport
+#else
+    use ^/core/noimpl/hwpwm_noimpl  reexport
+#endif
+
+object OHwPwmChannel(OHwPwmChannel_impl):
+
+endobject
+
+

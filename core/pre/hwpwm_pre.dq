@@ -1,0 +1,7 @@
+
+object OHwPwmChannel_pre:
+public
+    devnum           : int = -1
+    initialized      : bool = false
+
+endobject
