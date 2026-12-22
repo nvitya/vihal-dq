@@ -1,3 +1,5 @@
+use ^/hwdma
+
 object OHwUart_pre:
 	devnum       : int  = -1
 	initialized  : bool = false
@@ -9,6 +11,6 @@ object OHwUart_pre:
     singlewire   : bool = false  // single wire mode (half duplex)
 	periphclock  : uint
 
-	//THwDmaChannel *      txdma = nullptr;
-	//THwDmaChannel *      rxdma = nullptr;
+	txdma        : OHwDmaChannel = nil
+	rxdma        : OHwDmaChannel = nil
 endobject

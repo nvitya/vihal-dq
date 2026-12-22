@@ -1,5 +1,6 @@
 use ^/platform
 use ^/core/hwuart_pre  reexport
+use ^/hwdma
 
 object OHwUart_impl(OHwUart_pre):
 
@@ -15,13 +16,9 @@ object OHwUart_impl(OHwUart_pre):
 	func SendFinished() -> bool ..
 
     // Dma
-/*
-	func DmaAssign(istx : bool, admach : ^OHwDmaChannel) ..
-	func DmaStartSend(THwDmaTransfer * axfer) -> bool ..
-	func DmaStartRecv(THwDmaTransfer * axfer) -> bool ..
-	func DmaSendCompleted() -> bool ..
-	func DmaRecvCompleted() -> bool ..
-*/
+	func DmaAssign(istx : bool, admach : OHwDmaChannel) ..
+	func DmaStartSend(axfer : ref SHwDmaTransfer) -> bool ..
+	func DmaStartRecv(axfer : ref SHwDmaTransfer) -> bool ..
 endobject
 
 implementation
@@ -290,3 +287,46 @@ func OHwUart_impl.SendFinished() -> bool:
 		return false
 	endif
 endfunc
+
+func OHwUart_impl.DmaAssign(istx : bool, admach : OHwDmaChannel):
+	use *
+	if istx:
+		txdma = admach
+		#ifdef USART_TDR_TDR
+			admach.Prepare(istx, %regs.TDR, 0)
+		#else
+			admach.Prepare(istx, %regs.DR, 0)
+		#endif
+	else:
+		rxdma = admach
+		#ifdef USART_RDR_RDR
+			admach.Prepare(istx, %regs.RDR, 0)
+		#else
+			admach.Prepare(istx, %regs.DR, 0)
+		#endif
+	endif
+endfunc
+
+func OHwUart_impl.DmaStartSend(axfer : ref SHwDmaTransfer) -> bool:
+	if txdma == nil:
+		return false
+	endif
+
+	regs.CR3 |= (1 << 7)  // enable the TX DMA
+
+	txdma.StartTransfer(axfer)
+	return true
+endfunc
+
+func OHwUart_impl.DmaStartRecv(axfer : ref SHwDmaTransfer) -> bool:
+	if rxdma == nil:
+		return false
+	endif
+
+	regs.CR3 |= (1 << 6)  // enable the RX DMA
+
+	rxdma.StartTransfer(axfer)
+	return true
+endfunc
+
+
