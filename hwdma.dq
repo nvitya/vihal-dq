@@ -31,7 +31,9 @@ use ^/platform
 
     use ^/core/hwdma_pre reexport
 
-    #warning "hwdma is not implemented"
+    #ifndef SKIP_DMA_NOIMPL_WARNING
+        #warning "hwdma is not implemented"
+    #endif
     const HWDMA_IMPLEMENTED : bool = false
 
     object OHwDmaChannel_impl(OHwDmaChannel_pre):

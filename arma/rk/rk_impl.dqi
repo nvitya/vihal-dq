@@ -10,6 +10,8 @@ const HWSPI_IMPL    : rostr = "\{HWIMPL_ROOT}/hwspi_rk"
 const HWCAN_IMPL    : rostr = "\{HWIMPL_ROOT}/hwcan_rk"
 const HWPWM_IMPL    : rostr = "\{HWIMPL_ROOT}/hwpwm_rk"
 
+#define SKIP_DMA_NOIMPL_WARNING : bool = true
+
 // warning this supports ARM_A and ARM_M too !
 #ifdef ARM_A
     #include "../arma_platform.dqi"
