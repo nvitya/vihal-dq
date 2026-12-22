@@ -9,5 +9,17 @@ const HWCLKCNT_IMPL : rostr = "\{HWIMPL_ROOT}/hwclkcnt_stm32"
 const HWPINS_IMPL   : rostr = "\{HWIMPL_ROOT}/hwpins_stm32"
 const HWUART_IMPL   : rostr = "\{HWIMPL_ROOT}/hwuart_stm32"
 
+#ifdef MCUSF_H7RS
+    #define HWDMA_V3
+    const HWDMACHANNEL_IMPL : rostr = "\{HWIMPL_ROOT}/hwdma_stm32_v3"
+#elifdef MCUSF_H7
+    #define HWDMA_V2
+    #define HWDMA_MXB
+    const HWDMACHANNEL_IMPL : rostr = "\{HWIMPL_ROOT}/hwdma_stm32_v2"
+#else
+    #define HWDMA_V1
+    const HWDMACHANNEL_IMPL : rostr = "\{HWIMPL_ROOT}/hwdma_stm32"
+#endif
+
 // finish the vihal configuration with the platform
 #include "../armm_platform.dqi"

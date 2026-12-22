@@ -1,0 +1,258 @@
+/* This file is a part of the VIHAL-DQ project: https://github.com/nvitya/vihal-dq
+ * Copyright (c) 2026 Viktor Nagy, nvitya
+ *
+ * This software is provided 'as-is', without any express or implied warranty.
+ * In no event will the authors be held liable for any damages arising from
+ * the use of this software. Permission is granted to anyone to use this
+ * software for any purpose, including commercial applications, and to alter
+ * it and redistribute it freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software. If you use this software in
+ *    a product, an acknowledgment in the product documentation would be
+ *    appreciated but is not required.
+ *
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.
+ *
+ * 3. This notice may not be removed or altered from any source distribution.
+ * --------------------------------------------------------------------------- */
+/*  file:     hwdma_stm32_legacy.dq
+ *  brief:    STM32 DMA for F0, F1, F3, F4, F7, G0, G4, WB
+ *  crated:   2026-12-22 (DQ), 2018-02-10 (C++)
+ *  authors:  nvitya
+*/
+
+// V1 channels and H7 BDMA share the CCR layout. V1 and H7 streams share CR.
+use ^/platform
+use ^/core/hwdma_pre reexport
+
+object OHwDmaLegacy(OHwDmaChannel_pre):
+    // Stream burst codes 0..3 select 1, 4, 8 or 16 beats.
+    per_burst           : uint = 0
+    mem_burst           : uint = 0
+    per_flow_controller : uint = 0  // 0 = DMA, 1 = peripheral
+    fifo_mode           : uint = 0  // 0 = direct mode, 1 = FIFO mode
+    fifo_thr            : uint = 0  // 0 = 1/4, 1 = 1/2, 2 = 3/4, 3 = full
+
+    dmanum        : int = 1
+    crreg         : ^ [[regrw]] uint32
+    ndtreg        : ^ [[regrw]] uint32
+    irqstreg      : ^ [[regrw]] uint32
+    irqstclrreg   : ^ [[regrw]] uint32
+    irqstshift    : uint = 0
+    irqclrmask    : uint32 = 0
+
+    func Prepare(aistx : bool, aperiphaddr : pointer, aflags : uint)  [[inline]]:
+        istx = aistx
+        periphaddr = aperiphaddr
+    endfunc
+
+    func Disable()  [[inline]]:
+        crreg^ &= ~1  // EN: disable the channel / stream
+        while crreg^ & 1 <> 0:
+        endwhile
+        ndtreg^ = 0  // Clear the remaining transfer count.
+    endfunc
+
+    func Enable()  [[inline]]:
+        crreg^ |= 1  // EN: start the channel / stream
+    endfunc
+
+    func Enabled() -> bool  [[inline]]:
+        return crreg^ & 1 <> 0
+    endfunc
+
+    func Active() -> bool  [[inline]]:
+      #ifdef HWDMA_V1
+        return Enabled() and ndtreg^ <> 0
+      #else
+        return Enabled()
+      #endif
+    endfunc
+
+    // MDMA counts bytes. Streams and basic channels count transfer items.
+    func Remaining() -> uint  [[inline]]:
+      #ifdef HWDMA_V2
+        use *
+        if dmanum == 0:
+            return ndtreg^ & MDMA_CBNDTR_BNDT
+        endif
+      #endif
+        return ndtreg^ & 0xFFFF
+    endfunc
+
+    func ClearIrqFlag()  [[inline]]:
+        irqstclrreg^ = irqclrmask
+    endfunc
+
+protected
+    #ifdef DMA1_Stream0_BASE
+        func InitStream(dma : ^DMA_TypeDef, stream : ^DMA_Stream_TypeDef, index : uint) ..
+        func SetStream(stream : ^DMA_Stream_TypeDef, channel : uint, xfer : ref SHwDmaTransfer) ..
+    #endif
+    #if Defined(DMA1_Channel1_BASE) or Defined(BDMA_Channel0_BASE)
+        func ChannelControl(xfer : ref SHwDmaTransfer) -> uint32 ..
+    #endif
+endobject
+
+implementation
+
+func WidthCode(width : byte) -> uint:
+    if width == 4:
+        return 2
+    elif width == 2:
+        return 1
+    endif
+    return 0
+endfunc
+
+#ifdef DMA1_Stream0_BASE
+
+func OHwDmaLegacy.InitStream(dma : ^DMA_TypeDef, stream : ^DMA_Stream_TypeDef, index : uint):
+    crreg  = %stream.CR
+    ndtreg = %stream.NDTR
+    if index < 4:
+        irqstreg    = %dma.LISR
+        irqstclrreg = %dma.LIFCR
+    else:
+        irqstreg    = %dma.HISR
+        irqstclrreg = %dma.HIFCR
+    endif
+    // Each half has four groups starting at bits 0, 6, 16 and 22.
+    irqstshift = (index & 2) * 8 + (index & 1) * 6
+    irqclrmask = 0x3D << irqstshift
+endfunc
+
+func OHwDmaLegacy.SetStream(stream : ^DMA_Stream_TypeDef, channel : uint, xfer : ref SHwDmaTransfer):
+    use *
+    var size : uint = WidthCode(xfer.bytewidth)
+    var psize : uint = size
+    var flags : uint = xfer.flags
+    if flags & DMATR_PER32 <> 0:
+        psize = 2
+    endif
+    // DMA stream control register (DMA_SxCR).
+    var cr : uint = (0
+        | (channel << 25)                   // CHSEL(3): Channel selection on V1, reserved on H7 (0)
+        | ((mem_burst & 3) << 23)           // MBURST(2): Memory burst, 0 = single transfer
+        | ((per_burst & 3) << 21)           // PBURST(2): Peripheral burst
+        | (0 << 19)                         // CT: Current target (double buffer mode)
+        | (0 << 18)                         // DBM: Double buffer mode disabled
+        | ((priority & 3) << 16)            // PL(2): Priority level
+        | (0 << 15)                         // PINCOS: Peripheral increment offset follows PSIZE
+        | (size << 13)                      // MSIZE(2): Memory data size, 0 = 8, 1 = 16, 2 = 32 bits
+        | (psize << 11)                     // PSIZE(2): Peripheral data size, same encoding
+        | (0 << 10)                         // MINC: Memory increment mode (set below)
+        | (0 << 9)                          // PINC: Peripheral increment mode (set below)
+        | (0 << 8)                          // CIRC: Circular mode (set below)
+        | (0 << 6)                          // DIR(2): 0 = per->mem, 1 = mem->per, 2 = mem->mem
+        | ((per_flow_controller & 1) << 5)  // PFCTRL: 0 = DMA is the flow controller
+        | (0 << 4)                          // TCIE: Transfer complete interrupt enable
+        | (0 << 3)                          // HTIE: Half transfer interrupt enable
+        | (0 << 2)                          // TEIE: Transfer error interrupt enable
+        | (0 << 1)                          // DMEIE: Direct mode error interrupt enable
+        | (0 << 0)                          // EN: Keep disabled until the transfer starts
+    )
+    if flags & DMATR_IRQ <> 0:
+        cr |= DMA_SxCR_TCIE  // TCIE: Transfer complete interrupt
+    endif
+    if flags & DMATR_IRQ_HALF <> 0:
+        cr |= DMA_SxCR_HTIE  // HTIE: Half transfer interrupt
+    endif
+    if flags & DMATR_CIRCULAR <> 0:
+        cr |= DMA_SxCR_CIRC  // CIRC: Circular mode
+    endif
+
+    // DMA stream FIFO control register (DMA_SxFCR).
+    var fcr : uint = (0
+        | (0 << 7)                // FEIE: FIFO error interrupt enable
+        | (0 << 3)                // FS(3): FIFO status (read-only)
+        | ((fifo_mode & 1) << 2)  // DMDIS: 1 = FIFO mode, 0 = direct mode
+        | (fifo_thr & 3)          // FTH(2): FIFO threshold, 3 = FIFO full
+    )
+    if flags & DMATR_MEM_TO_MEM <> 0:
+        cr |= DMA_SxCR_DIR_1  // DIR = 2: memory to memory
+        fcr |= DMA_SxFCR_DMDIS  // Memory copies require the FIFO.
+        if flags & DMATR_NO_SRC_INC == 0:
+            cr |= DMA_SxCR_PINC  // Increment source address (PAR)
+        endif
+        if flags & DMATR_NO_DST_INC == 0:
+            cr |= DMA_SxCR_MINC
+        endif
+        stream.PAR = uint(xfer.srcaddr)
+        stream.M0AR = uint(xfer.dstaddr)
+    else:
+        if flags & DMATR_NO_ADDR_INC == 0:
+            cr |= DMA_SxCR_MINC
+        endif
+        stream.PAR = uint(periphaddr)
+        if istx:
+            cr |= DMA_SxCR_DIR_0  // DIR = 1: memory to peripheral
+            stream.M0AR = uint(xfer.srcaddr)
+        else:
+            stream.M0AR = uint(xfer.dstaddr)
+        endif
+    endif
+    stream.CR = cr
+    stream.FCR = fcr
+    stream.NDTR = xfer.count  // NDT(16): Number of data items to transfer
+endfunc
+
+#endif
+
+#if Defined(DMA1_Channel1_BASE) or Defined(BDMA_Channel0_BASE)
+
+func OHwDmaLegacy.ChannelControl(xfer : ref SHwDmaTransfer) -> uint32:
+    use *
+    var size  : uint = WidthCode(xfer.bytewidth)
+    var psize : uint = size
+    var flags : uint = xfer.flags
+    if flags & DMATR_PER32 <> 0:
+        psize = 2
+    endif
+    // Basic DMA channel / H7 BDMA channel configuration register (CCR).
+    // BDMA also has DBM (bit 15) and CT (bit 16), both remain clear.
+    var cr : uint = (0
+        | (0 << 14)               // MEM2MEM: Memory to memory mode (set below)
+        | ((priority & 3) << 12)  // PL(2): Priority level
+        | (size << 10)            // MSIZE(2): Memory data size, 0 = 8, 1 = 16, 2 = 32 bits
+        | (psize << 8)            // PSIZE(2): Peripheral data size, same encoding
+        | (0 << 7)                // MINC: Memory increment mode (set below)
+        | (0 << 6)                // PINC: Peripheral increment mode (set below)
+        | (0 << 5)                // CIRC: Circular mode (set below)
+        | (0 << 4)                // DIR: 0 = per->mem, 1 = mem->per
+        | (0 << 3)                // TEIE: Transfer error interrupt enable
+        | (0 << 2)                // HTIE: Half transfer interrupt enable
+        | (0 << 1)                // TCIE: Transfer complete interrupt enable
+        | (0 << 0)                // EN: Keep disabled until the transfer starts
+    )
+    if flags & DMATR_IRQ <> 0:
+        cr |= 1 << 1  // TCIE
+    endif
+    if flags & DMATR_IRQ_HALF <> 0:
+        cr |= 1 << 2  // HTIE
+    endif
+    if flags & DMATR_CIRCULAR <> 0:
+        cr |= 1 << 5  // CIRC
+    endif
+    if flags & DMATR_MEM_TO_MEM <> 0:
+        cr |= 1 << 14  // MEM2MEM
+        if flags & DMATR_NO_SRC_INC == 0:
+            cr |= 1 << 6  // PINC
+        endif
+        if flags & DMATR_NO_DST_INC == 0:
+            cr |= 1 << 7  // MINC
+        endif
+    else:
+        if istx:
+            cr |= 1 << 4  // DIR = 1: memory to peripheral
+        endif
+        if flags & DMATR_NO_ADDR_INC == 0:
+            cr |= 1 << 7  // MINC
+        endif
+    endif
+    return cr
+endfunc
+
+#endif

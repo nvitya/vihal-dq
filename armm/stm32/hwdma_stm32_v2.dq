@@ -1,0 +1,287 @@
+/* This file is a part of the VIHAL-DQ project: https://github.com/nvitya/vihal-dq
+ * Copyright (c) 2026 Viktor Nagy, nvitya
+ *
+ * This software is provided 'as-is', without any express or implied warranty.
+ * In no event will the authors be held liable for any damages arising from
+ * the use of this software. Permission is granted to anyone to use this
+ * software for any purpose, including commercial applications, and to alter
+ * it and redistribute it freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software. If you use this software in
+ *    a product, an acknowledgment in the product documentation would be
+ *    appreciated but is not required.
+ *
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.
+ *
+ * 3. This notice may not be removed or altered from any source distribution.
+ * --------------------------------------------------------------------------- */
+/*
+ *  file:     hwdma_stm32_v2.dq
+ *  brief:    3x DMA for the STM32H7 series: MDMA + (x)DMA + BDMA
+ *  created:  2026-12-22 (DQ), 2020-12-11 (C++)
+ *  authors:  nvitya
+*/
+
+
+use ^/platform
+use ./hwdma_stm32_legacy reexport
+
+const HWDMA_MDMA : int = 0
+const HWDMA_DMA1 : int = 1
+const HWDMA_DMA2 : int = 2
+const HWDMA_BDMA : int = 3
+
+object OHwDmaChannel_impl(OHwDmaLegacy):
+    mregs : ^MDMA_Channel_TypeDef = nil
+    xregs : ^DMA_Stream_TypeDef = nil
+    bregs : ^BDMA_Channel_TypeDef = nil
+    rqnum : uint = 0
+
+    func Init(admanum : int, achannel : int, arequest : int) -> bool ..
+    func PrepareTransfer(axfer : ref SHwDmaTransfer) ..
+    func StartPreparedTransfer() ..
+    func StartMemToMem(axfer : ref SHwDmaTransfer) -> bool ..
+
+private
+    func SetMaster(xfer : ref SHwDmaTransfer) ..
+endobject
+
+
+implementation
+
+
+func OHwDmaChannel_impl.Init(admanum : int, achannel : int, arequest : int) -> bool:
+    use *
+    initialized = false
+    mregs = nil
+    xregs = nil
+    bregs = nil
+    if achannel < 0 or achannel > 15 or (admanum <> HWDMA_MDMA and achannel > 7):
+        return false
+    endif
+
+    if admanum == HWDMA_MDMA:
+        RCC.AHB3ENR |= RCC_AHB3ENR_MDMAEN
+        mregs = ^MDMA_Channel_TypeDef(MDMA_Channel0_BASE + achannel * (MDMA_Channel1_BASE - MDMA_Channel0_BASE))
+        crreg = %mregs.CCR
+        ndtreg = %mregs.CBNDTR
+        irqstreg = %mregs.CISR
+        irqstclrreg = %mregs.CIFCR
+        irqstshift = 0
+        irqclrmask = 0x1F
+    elif admanum == HWDMA_DMA1 or admanum == HWDMA_DMA2:
+        var offset : uint = achannel * (DMA1_Stream1_BASE - DMA1_Stream0_BASE)
+        if admanum == HWDMA_DMA1:
+            RCC.AHB1ENR |= RCC_AHB1ENR_DMA1EN
+            xregs = ^DMA_Stream_TypeDef(DMA1_Stream0_BASE + offset)
+            InitStream(DMA1, xregs, achannel)
+        else:
+            RCC.AHB1ENR |= RCC_AHB1ENR_DMA2EN
+            xregs = ^DMA_Stream_TypeDef(DMA2_Stream0_BASE + offset)
+            InitStream(DMA2, xregs, achannel)
+        endif
+    elif admanum == HWDMA_BDMA:
+        RCC.AHB4ENR |= RCC_AHB4ENR_BDMAEN
+        bregs = ^BDMA_Channel_TypeDef(BDMA_Channel0_BASE + achannel * (BDMA_Channel1_BASE - BDMA_Channel0_BASE))
+        crreg = %bregs.CCR
+        ndtreg = %bregs.CNDTR
+        irqstreg = %BDMA.ISR
+        irqstclrreg = %BDMA.IFCR
+        irqstshift = 4 * achannel
+        irqclrmask = 0xF << irqstshift
+    else:
+        return false
+    endif
+
+    dmanum = admanum
+    chnum = achannel
+    rqnum = arequest
+    Disable()
+    if xregs <> nil:
+        var muxch : uint = (dmanum - 1) * 8 + achannel
+        DMAMUX1[muxch]^.CCR = (0
+            | (rqnum & DMAMUX_CxCR_DMAREQ_ID)  // DMAREQ_ID: DMA request identification (MCU-specific width)
+            | (0 << 8)                         // SOIE: Synchronization overrun interrupt enable
+            | (0 << 9)                         // EGE: Event generation enable
+            | (0 << 16)                        // SE: Synchronization enable
+            | (0 << 17)                        // SPOL(2): Synchronization polarity
+            | (0 << 19)                        // NBREQ(5): Number of DMA requests minus 1 to forward
+            | (0 << 24)                        // SYNC_ID(5): Synchronization identification
+        )
+    elif bregs <> nil:
+        DMAMUX2[achannel]^.CCR = (0
+            | (rqnum & DMAMUX_CxCR_DMAREQ_ID)  // DMAREQ_ID: DMA request identification (MCU-specific width)
+            | (0 << 8)                         // SOIE: Synchronization overrun interrupt enable
+            | (0 << 9)                         // EGE: Event generation enable
+            | (0 << 16)                        // SE: Synchronization enable
+            | (0 << 17)                        // SPOL(2): Synchronization polarity
+            | (0 << 19)                        // NBREQ(5): Number of DMA requests minus 1 to forward
+            | (0 << 24)                        // SYNC_ID(5): Synchronization identification
+        )
+    endif
+    Prepare(true, nil, 0)
+    initialized = true
+    return true
+endfunc
+
+func OHwDmaChannel_impl.PrepareTransfer(axfer : ref SHwDmaTransfer):
+    use *
+    Disable()
+    ClearIrqFlag()
+    if xregs <> nil:
+        SetStream(xregs, 0, axfer)
+    elif bregs <> nil:
+        bregs.CCR = ChannelControl(axfer)
+        if axfer.flags & DMATR_MEM_TO_MEM <> 0:
+            bregs.CPAR = uint(axfer.srcaddr)
+            bregs.CM0AR = uint(axfer.dstaddr)
+        elif istx:
+            bregs.CPAR = uint(periphaddr)
+            bregs.CM0AR = uint(axfer.srcaddr)
+        else:
+            bregs.CPAR = uint(periphaddr)
+            bregs.CM0AR = uint(axfer.dstaddr)
+        endif
+        bregs.CM1AR = bregs.CM0AR
+        bregs.CNDTR = axfer.count  // NDT(16): Number of data items to transfer
+    else:
+        SetMaster(axfer)
+    endif
+endfunc
+
+func OHwDmaChannel_impl.SetMaster(xfer : ref SHwDmaTransfer):
+    use *
+    var width : uint = 0
+    if   xfer.bytewidth == 2:  width = 1
+    elif xfer.bytewidth == 4:  width = 2
+    elif xfer.bytewidth == 8:  width = 3
+    endif
+
+    var sw : uint = width
+    var dw : uint = width
+    var src : uint = uint(xfer.srcaddr)
+    var dst : uint = uint(xfer.dstaddr)
+    var flags : uint = xfer.flags
+    // MDMA channel transfer configuration register (CTCR).
+    var ctcr : uint = (0
+        | (0 << 31)                                   // BWM: 0 = destination is not bufferable
+        | (0 << 30)                                   // SWRM: 1 = hardware requests ignored
+        | (0 << 28)                                   // TRGM(2): Trigger mode, 0 = one buffer transfer per trigger
+        | (0 << 26)                                   // PAM(2): 0 = right aligned
+        | (0 << 25)                                   // PKE: Pack enable
+        | (((1 << width) - 1) << MDMA_CTCR_TLEN_Pos)  // TLEN(7): Buffer transfer length (bytes - 1)
+        | (0 << 15)                                   // DBURST(3): Destination burst, 0 = single
+        | (0 << 12)                                   // SBURST(3): Source burst, 0 = single
+        | (0 << 10)                                   // DINCOS(2): Destination increment offset (set below)
+        | (0 << 8)                                    // SINCOS(2): Source increment offset (set below)
+        | (0 << 6)                                    // DSIZE(2): Destination data size (set below)
+        | (0 << 4)                                    // SSIZE(2): Source data size (set below)
+        | (0 << 2)                                    // DINC(2): 0 = fixed, 2 = +DINCOS, 3 = -DINCOS
+        | (0 << 0)                                    // SINC(2): 0 = fixed, 2 = +SINCOS, 3 = -SINCOS
+    )
+    // MDMA channel trigger and bus selection register (CTBR).
+    var ctbr : uint = (0
+        | (0 << 17)                 // DBUS: Destination bus, 0 = system/AXI, 1 = AHB/TCM
+        | (0 << 16)                 // SBUS: Source bus, 0 = system/AXI, 1 = AHB/TCM
+        | (rqnum & MDMA_CTBR_TSEL)  // TSEL(8): Trigger selection
+    )
+
+    if flags & DMATR_MEM_TO_MEM <> 0:
+        // A single software request starts the whole block.
+        ctcr |= (0
+            | MDMA_CTCR_SWRM    // SWRM: Ignore hardware requests
+            | MDMA_CTCR_TRGM_0  // TRGM = 1: One block per software request
+        )
+        if flags & DMATR_NO_SRC_INC == 0:
+            ctcr |= MDMA_CTCR_SINC_1
+        endif
+        if flags & DMATR_NO_DST_INC == 0:
+            ctcr |= MDMA_CTCR_DINC_1
+        endif
+    elif istx:
+        dst = uint(periphaddr)
+        if flags & DMATR_PER32 <> 0:
+            dw = 2
+        endif
+        if flags & DMATR_NO_ADDR_INC == 0:
+            ctcr |= MDMA_CTCR_SINC_1
+        endif
+    else:
+        src = uint(periphaddr)
+        if flags & DMATR_PER32 <> 0:
+            sw = 2
+        endif
+        if flags & DMATR_NO_ADDR_INC == 0:
+            ctcr |= MDMA_CTCR_DINC_1
+        endif
+    endif
+
+    // TCM is reached through the AHB port, SRAM through AXI.
+    if src < 0x24000000:
+        ctbr |= MDMA_CTBR_SBUS
+    endif
+    if dst < 0x24000000:
+        ctbr |= MDMA_CTBR_DBUS
+    endif
+    // Data sizes and increment offsets: 0 = 8, 1 = 16, 2 = 32, 3 = 64 bits.
+    ctcr |= (0
+        | (dw << MDMA_CTCR_DINCOS_Pos)  // DINCOS(2): Destination increment offset
+        | (sw << MDMA_CTCR_SINCOS_Pos)  // SINCOS(2): Source increment offset
+        | (dw << MDMA_CTCR_DSIZE_Pos)   // DSIZE(2): Destination data size
+        | (sw << MDMA_CTCR_SSIZE_Pos)   // SSIZE(2): Source data size
+    )
+
+    // MDMA channel control register (CCR).
+    var ccr : uint = (0
+        | (0 << 16)                            // SWRQ: Software request (issued when starting)
+        | (0 << 14)                            // WEX: Exchange the 32-bit words in each 64-bit doubleword
+        | (0 << 13)                            // HEX: Exchange the 16-bit halfwords in each 32-bit word
+        | (0 << 12)                            // BEX: Exchange the bytes in each 16-bit halfword
+        | ((priority & 3) << MDMA_CCR_PL_Pos)  // PL(2): Priority level
+        | (0 << 5)                             // TCIE: Buffer transfer complete interrupt enable
+        | (0 << 4)                             // BTIE: Block transfer complete interrupt enable
+        | (0 << 3)                             // BRTIE: Block repeat transfer complete interrupt enable
+        | (0 << 2)                             // CTCIE: Channel transfer complete interrupt enable
+        | (0 << 1)                             // TEIE: Transfer error interrupt enable
+        | (0 << 0)                             // EN: Keep disabled until the transfer starts
+    )
+    if flags & DMATR_IRQ <> 0:
+        ccr |= MDMA_CCR_CTCIE  // CTCIE: Channel transfer complete interrupt
+    endif
+
+    mregs.CCR = ccr
+    mregs.CSAR = src
+    mregs.CDAR = dst
+    mregs.CTCR = ctcr
+    mregs.CTBR = ctbr
+    mregs.CBNDTR = (0
+        | (0 << 20)                                   // BRC(12): Block repeat count
+        | ((xfer.count << width) & MDMA_CBNDTR_BNDT)  // BNDT(17): Block number of data bytes
+    )
+    mregs.CBRUR = 0  // Block repeat address updates disabled
+    mregs.CLAR = 0   // No linked list
+    mregs.CMAR = 0   // No post-transfer mask address
+    mregs.CMDR = 0   // No post-transfer mask data
+endfunc
+
+func OHwDmaChannel_impl.StartPreparedTransfer():
+    use *
+    Enable()
+    if mregs <> nil and mregs.CTCR & MDMA_CTCR_SWRM <> 0:
+        mregs.CCR |= MDMA_CCR_SWRQ  // SWRQ: Software transfer request
+    endif
+endfunc
+
+func OHwDmaChannel_impl.StartMemToMem(axfer : ref SHwDmaTransfer) -> bool:
+    use *
+    if not initialized:
+        return false
+    endif
+    var copy : SHwDmaTransfer = axfer
+    copy.flags |= DMATR_MEM_TO_MEM
+    PrepareTransfer(copy)
+    StartPreparedTransfer()
+    return true
+endfunc

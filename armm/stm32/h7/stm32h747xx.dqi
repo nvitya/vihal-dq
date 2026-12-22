@@ -1183,7 +1183,7 @@ struct RTC_TypeDef:
     TAMPCR       : [[regrw]]  uint32
     ALRMASSR     : [[regrw]]  uint32
     ALRMBSSR     : [[regrw]]  uint32
-    |           : [[regrw]]  uint32
+    OR           : [[regrw]]  uint32
     BKP0R        : [[regrw]]  uint32
     BKP1R        : [[regrw]]  uint32
     BKP2R        : [[regrw]]  uint32
@@ -1386,7 +1386,7 @@ endstruct
 struct COMPOPT_TypeDef:
     SR           : [[regrw]]  uint32
     ICFR         : [[regrw]]  uint32
-    |           : [[regrw]]  uint32
+    OR           : [[regrw]]  uint32
 endstruct
 
 struct COMP_TypeDef:
@@ -1422,7 +1422,7 @@ struct SWPMI_TypeDef:
     RFL          : [[regrw]]  uint32
     TDR          : [[regrw]]  uint32
     RDR          : [[regrw]]  uint32
-    |           : [[regrw]]  uint32
+    OR           : [[regrw]]  uint32
 endstruct
 
 struct WWDG_TypeDef:
@@ -2332,8 +2332,11 @@ const DLYB_SDMMC1  :? = ^DLYB_TypeDef(DLYB_SDMMC1_BASE)
 const DBGMCU       :? = ^DBGMCU_TypeDef(DBGMCU_BASE)
 const JPEG         :? = ^JPEG_TypeDef(JPGDEC_BASE)
 const HSEM         :? = ^HSEM_TypeDef(HSEM_BASE)
+#ifdef CORE_CM4
 const HSEM_COMMON  :? = ^HSEM_Common_TypeDef((HSEM_BASE + 0x110))
+#else
 const HSEM_COMMON  :? = ^HSEM_Common_TypeDef((HSEM_BASE + 0x100))
+#endif
 const LTDC         :? = ^LTDC_TypeDef(LTDC_BASE)
 const LTDC_Layer1  :? = ^LTDC_Layer_TypeDef(LTDC_Layer1_BASE)
 const LTDC_Layer2  :? = ^LTDC_Layer_TypeDef(LTDC_Layer2_BASE)

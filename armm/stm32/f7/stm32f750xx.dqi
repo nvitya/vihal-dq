@@ -558,7 +558,7 @@ struct RTC_TypeDef:
     TAMPCR       : [[regrw]]  uint32
     ALRMASSR     : [[regrw]]  uint32
     ALRMBSSR     : [[regrw]]  uint32
-    |           : [[regrw]]  uint32
+    OR           : [[regrw]]  uint32
     BKP0R        : [[regrw]]  uint32
     BKP1R        : [[regrw]]  uint32
     BKP2R        : [[regrw]]  uint32
@@ -690,7 +690,7 @@ struct TIM_TypeDef:
     BDTR         : [[regrw]]  uint32
     DCR          : [[regrw]]  uint32
     DMAR         : [[regrw]]  uint32
-    |           : [[regrw]]  uint32
+    OR           : [[regrw]]  uint32
     CCMR3        : [[regrw]]  uint32
     CCR5         : [[regrw]]  uint32
     CCR6         : [[regrw]]  uint32
@@ -1147,9 +1147,9 @@ const(uint32):
     LSI_STARTUP_TIME     = 40
 endconst
 
-const VREFINT_CAL_ADDR_CMSIS :? = ^uint16_t((0x1FF0F44A))
-const TEMPSENSOR_CAL1_ADDR_CMSIS :? = ^uint16_t((0x1FF0F44C))
-const TEMPSENSOR_CAL2_ADDR_CMSIS :? = ^uint16_t((0x1FF0F44E))
+const VREFINT_CAL_ADDR_CMSIS :? = ^uint16((0x1FF0F44A))
+const TEMPSENSOR_CAL1_ADDR_CMSIS :? = ^uint16((0x1FF0F44C))
+const TEMPSENSOR_CAL2_ADDR_CMSIS :? = ^uint16((0x1FF0F44E))
 const(uint32):
     ADC_SR_AWD_Pos       = 0
     ADC_SR_AWD_Msk       = (0x1 << ADC_SR_AWD_Pos)

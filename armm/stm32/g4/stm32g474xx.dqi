@@ -427,7 +427,7 @@ struct LPTIM_TypeDef:
     CMP          : [[regrw]]  uint32
     ARR          : [[regrw]]  uint32
     CNT          : [[regrw]]  uint32
-    |           : [[regrw]]  uint32
+    OR           : [[regrw]]  uint32
 endstruct
 
 struct OPAMP_TypeDef:
@@ -669,7 +669,7 @@ struct TIM_TypeDef:
     TISEL        : [[regrw]]  uint32
     AF1          : [[regrw]]  uint32
     AF2          : [[regrw]]  uint32
-    |           : [[regrw]]  uint32
+    OR           : [[regrw]]  uint32
     RESERVED0    :            [220] uint32
     DCR          : [[regrw]]  uint32
     DMAR         : [[regrw]]  uint32

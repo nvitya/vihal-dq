@@ -1,0 +1,200 @@
+/* This file is a part of the VIHAL-DQ project: https://github.com/nvitya/vihal-dq
+ * Copyright (c) 2026 Viktor Nagy, nvitya
+ *
+ * This software is provided 'as-is', without any express or implied warranty.
+ * In no event will the authors be held liable for any damages arising from
+ * the use of this software. Permission is granted to anyone to use this
+ * software for any purpose, including commercial applications, and to alter
+ * it and redistribute it freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software. If you use this software in
+ *    a product, an acknowledgment in the product documentation would be
+ *    appreciated but is not required.
+ *
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.
+ *
+ * 3. This notice may not be removed or altered from any source distribution.
+ * --------------------------------------------------------------------------- */
+// DQ adaptation of VIHAL hwdma_stm32
+
+use ^/platform
+use ./hwdma_stm32_legacy reexport
+
+object OHwDmaChannel_impl(OHwDmaLegacy):
+  #ifdef DMA1_Stream0_BASE
+    regs : ^DMA_Stream_TypeDef
+    streamnum : byte
+  #else
+    regs : ^DMA_Channel_TypeDef
+  #endif
+
+    // Streams are zero-based. Classic DMA channels are one-based.
+    func Init(admanum : int, achannel : int, arequest : int) -> bool ..
+    func PrepareTransfer(axfer : ref SHwDmaTransfer) ..
+    func StartPreparedTransfer():  Enable();  endfunc
+
+    func StartMemToMem(axfer : ref SHwDmaTransfer) -> bool:
+        use *
+        if not initialized:
+            return false
+        endif
+        var copy : SHwDmaTransfer = axfer
+        copy.flags |= DMATR_MEM_TO_MEM
+        PrepareTransfer(copy)
+        StartPreparedTransfer()
+        return true
+    endfunc
+endobject
+
+implementation
+
+#ifdef DMA1_Stream0_BASE
+
+func OHwDmaChannel_impl.Init(admanum : int, achannel : int, arequest : int) -> bool:
+    use *
+    initialized = false
+    if achannel < 0 or achannel > 7 or arequest < 0 or arequest > (DMA_SxCR_CHSEL >> 25):
+        return false
+    endif
+    var offset : uint = achannel * (DMA1_Stream1_BASE - DMA1_Stream0_BASE)
+    if admanum == 1:
+        RCC.AHB1ENR |= RCC_AHB1ENR_DMA1EN
+        regs = ^DMA_Stream_TypeDef(DMA1_Stream0_BASE + offset)
+        InitStream(DMA1, regs, achannel)
+    elif admanum == 2:
+        RCC.AHB1ENR |= RCC_AHB1ENR_DMA2EN
+        regs = ^DMA_Stream_TypeDef(DMA2_Stream0_BASE + offset)
+        InitStream(DMA2, regs, achannel)
+    else:
+        return false
+    endif
+    dmanum = admanum
+    streamnum = achannel
+    chnum = arequest
+    Prepare(true, nil, 0)
+    initialized = true
+    return true
+endfunc
+
+#else
+
+#ifdef DMA1_Channel8_BASE
+    const DMA1_COUNT : int = 8
+#elifdef DMA1_Channel7_BASE
+    const DMA1_COUNT : int = 7
+#elifdef DMA1_Channel6_BASE
+    const DMA1_COUNT : int = 6
+#else
+    const DMA1_COUNT : int = 5
+#endif
+
+#ifdef DMA2_Channel8_BASE
+    const DMA2_COUNT : int = 8
+#elifdef DMA2_Channel7_BASE
+    const DMA2_COUNT : int = 7
+#elifdef DMA2_Channel6_BASE
+    const DMA2_COUNT : int = 6
+#else
+    const DMA2_COUNT : int = 5
+#endif
+
+func OHwDmaChannel_impl.Init(admanum : int, achannel : int, arequest : int) -> bool:
+    use *
+    initialized = false
+    if achannel < 1 or achannel > 8:
+        return false
+    endif
+    var index : uint = achannel - 1
+    var offset : uint = index * (DMA1_Channel2_BASE - DMA1_Channel1_BASE)
+    var dma : ^DMA_TypeDef = nil
+    if admanum == 1 and achannel <= DMA1_COUNT:
+      #ifdef RCC_AHB1ENR_DMA1EN
+        RCC.AHB1ENR |= RCC_AHB1ENR_DMA1EN
+      #else
+        RCC.AHBENR |= RCC_AHBENR_DMA1EN
+      #endif
+        dma = DMA1
+        regs = ^DMA_Channel_TypeDef(DMA1_Channel1_BASE + offset)
+    #ifdef DMA2_Channel1_BASE
+    elif admanum == 2 and achannel <= DMA2_COUNT:
+      #ifdef RCC_AHB1ENR_DMA2EN
+        RCC.AHB1ENR |= RCC_AHB1ENR_DMA2EN
+      #else
+        RCC.AHBENR |= RCC_AHBENR_DMA2EN
+      #endif
+        dma = DMA2
+        regs = ^DMA_Channel_TypeDef(DMA2_Channel1_BASE + offset)
+    #endif
+    else:
+        return false
+    endif
+    dmanum = admanum
+    chnum = achannel
+    crreg = %regs.CCR
+    ndtreg = %regs.CNDTR
+    irqstreg = %dma.ISR
+    irqstclrreg = %dma.IFCR
+    irqstshift = 4 * index
+    irqclrmask = 0xF << irqstshift
+
+    #ifdef DMA1_CSELR
+        var sel : uint = DMA1_CSELR.CSELR & ~(0xF << irqstshift)
+        DMA1_CSELR.CSELR = sel | ((arequest & 15) << irqstshift)  // CxS(4): DMA channel request selection
+    #endif
+    #ifdef DMAMUX1_BASE
+      #ifdef RCC_AHB1ENR_DMAMUX1EN
+        RCC.AHB1ENR |= RCC_AHB1ENR_DMAMUX1EN
+      #endif
+        // Some parts leave a gap between the DMA1 and DMA2 request banks.
+        var mux : ^DMAMUX_Channel_TypeDef = DMAMUX1_Channel0
+      #ifdef DMA2_Channel1_BASE
+        if dmanum == 2:
+            #ifdef DMA1_Channel8_BASE
+                mux = DMAMUX1_Channel8
+            #elifdef DMA1_Channel7_BASE
+                mux = DMAMUX1_Channel7
+            #else
+                mux = DMAMUX1_Channel6
+            #endif
+        endif
+      #endif
+        mux[index]^.CCR = (0
+            | (arequest & DMAMUX_CxCR_DMAREQ_ID)  // DMAREQ_ID: DMA request identification (MCU-specific width)
+            | (0 << 8)                            // SOIE: Synchronization overrun interrupt enable
+            | (0 << 9)                            // EGE: Event generation enable
+            | (0 << 16)                           // SE: Synchronization enable
+            | (0 << 17)                           // SPOL(2): Synchronization polarity
+            | (0 << 19)                           // NBREQ(5): Number of DMA requests minus 1 to forward
+            | (0 << 24)                           // SYNC_ID(5): Synchronization identification
+            )
+    #endif
+    Prepare(true, nil, 0)
+    initialized = true
+    return true
+endfunc
+
+#endif
+
+func OHwDmaChannel_impl.PrepareTransfer(axfer : ref SHwDmaTransfer):
+    use *
+    Disable()
+    ClearIrqFlag()
+  #ifdef DMA1_Stream0_BASE
+    SetStream(regs, chnum, axfer)
+  #else
+    regs.CCR = ChannelControl(axfer)
+    if axfer.flags & DMATR_MEM_TO_MEM <> 0:
+        regs.CPAR = uint(axfer.srcaddr)
+        regs.CMAR = uint(axfer.dstaddr)
+    elif istx:
+        regs.CPAR = uint(periphaddr)
+        regs.CMAR = uint(axfer.srcaddr)
+    else:
+        regs.CPAR = uint(periphaddr)
+        regs.CMAR = uint(axfer.dstaddr)
+    endif
+    regs.CNDTR = axfer.count  // NDT(16): Number of data items to transfer
+  #endif
+endfunc

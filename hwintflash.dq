@@ -120,7 +120,7 @@ func OHwIntFlash.BeginOperation(op : int, aaddr : uint32, asrcptr : pointer, ale
     var mask : uint32 = 3
     if op <> INTFLASH_STATE_WRITEMEM:
         var blockmask : uint32 = EraseSize(aaddr) - 1
-        if (aaddr & blockmask) <> 0:
+        if aaddr & blockmask <> 0:
             errorcode = INTFLASH_ERROR_ADDRESS
             return false
         endif
@@ -183,7 +183,7 @@ func OHwIntFlash.Run():
                 if src^ <> dst^:
                     identical = false
                     // A zero bit cannot be programmed back to one without erasing.
-                    if (src^ & dst^) <> src^:
+                    if src^ & dst^ <> src^:
                         CmdEraseBlock()
                         phase = 4
                         return

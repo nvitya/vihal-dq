@@ -51,7 +51,7 @@ public
     func CheckZeroPacketSending(asendlen : uint, alastsegment : bool = true):
         use *
         send_zero_state = 0
-        if (attr & HWUSB_EP_TYPE_MASK) <> HWUSB_EP_TYPE_CONTROL and asendlen == maxlen and alastsegment:
+        if attr & HWUSB_EP_TYPE_MASK <> HWUSB_EP_TYPE_CONTROL and asendlen == maxlen and alastsegment:
             send_zero_state = 1
         endif
     endfunc

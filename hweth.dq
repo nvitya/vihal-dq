@@ -141,7 +141,7 @@ func OHwEth.PhyWaitReset() -> bool:
         if not MiiRead(HWETH_PHY_BCR_REG, %bcr):
             return false
         endif
-        if (bcr & (HWETH_PHY_BCR_RESET | HWETH_PHY_BCR_POWER_DOWN)) == 0:
+        if bcr & (HWETH_PHY_BCR_RESET | HWETH_PHY_BCR_POWER_DOWN) == 0:
             return true
         endif
         ++i
@@ -167,7 +167,7 @@ func OHwEth.PhyInit() -> bool:
 
     // Keep an active, fault-free link on LAN87xx PHYs.
     var faults : uint = HWETH_PHY_BSR_RMT_FAULT | HWETH_PHY_BSR_JABBER_DETECT
-    if id1 == 7 and (id2 == 0xC0F0 or id2 == 0xC130) and (bsr & (faults | HWETH_PHY_BSR_LINK_STATUS)) == HWETH_PHY_BSR_LINK_STATUS:
+    if id1 == 7 and (id2 == 0xC0F0 or id2 == 0xC130) and bsr & (faults | HWETH_PHY_BSR_LINK_STATUS) == HWETH_PHY_BSR_LINK_STATUS:
         link_up = true
         if not MiiRead(HWETH_PHY_SPEEDINFO_REG, %phy_speedinfo):
             return false
@@ -195,8 +195,8 @@ endfunc
 
 func OHwEth.AdjustSpeed(aphy_speedinfo : uint16):
     use *
-    SetSpeed((aphy_speedinfo & HWETH_PHY_SPEEDINFO_100M) <> 0)
-    SetDuplex((aphy_speedinfo & HWETH_PHY_SPEEDINFO_FULLDX) <> 0)
+    SetSpeed(aphy_speedinfo & HWETH_PHY_SPEEDINFO_100M <> 0)
+    SetDuplex(aphy_speedinfo & HWETH_PHY_SPEEDINFO_FULLDX <> 0)
     phy_speedinfo_prev = aphy_speedinfo & HWETH_PHY_SPEEDINFO_MASK
 endfunc
 
@@ -212,10 +212,10 @@ func OHwEth.PhyStatusPoll():
             phy_poll_state = 2
         else:
             phy_speedinfo = MiiData()
-            if (phy_speedinfo & HWETH_PHY_SPEEDINFO_MASK) <> phy_speedinfo_prev:
+            if phy_speedinfo & HWETH_PHY_SPEEDINFO_MASK <> phy_speedinfo_prev:
                 AdjustSpeed(phy_speedinfo)
             endif
-            var up : bool = (phy_bsr_value & HWETH_PHY_BSR_LINK_STATUS) <> 0
+            var up : bool = phy_bsr_value & HWETH_PHY_BSR_LINK_STATUS <> 0
             if up <> link_up:
                 if up:
                     Start()

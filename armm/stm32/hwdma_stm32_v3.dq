@@ -1,0 +1,277 @@
+/* This file is a part of the VIHAL-DQ project: https://github.com/nvitya/vihal-dq
+ * Copyright (c) 2026 Viktor Nagy, nvitya
+ *
+ * This software is provided 'as-is', without any express or implied warranty.
+ * In no event will the authors be held liable for any damages arising from
+ * the use of this software. Permission is granted to anyone to use this
+ * software for any purpose, including commercial applications, and to alter
+ * it and redistribute it freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software. If you use this software in
+ *    a product, an acknowledgment in the product documentation would be
+ *    appreciated but is not required.
+ *
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.
+ *
+ * 3. This notice may not be removed or altered from any source distribution.
+ * --------------------------------------------------------------------------- */
+/*
+ *  file:     hwdma_stm32_v3.dq
+ *  brief:    DMA for the STM32H7R/S series: GPDMA + HPDMA
+ *  date:     2026-12-22 (DQ), 2024-08-10 (C++)
+ *  authors:  nvitya
+*/
+
+use ^/platform
+use ^/core/hwdma_pre reexport
+
+const HWDMA_GPDMA : int = 0
+const HWDMA_HPDMA : int = 1
+
+// Compact linked-list node. Hardware reads only the fields selected by CLLR.
+struct SHwDmaLli3:
+    CBR     : uint32  // Byte count
+    SA_DA   : uint32  // Source or destination address
+    NEXTLLI : uint32  // Destination instead when reloading both addresses
+    link_both : uint32
+endstruct
+
+object OHwDmaChannel_impl(OHwDmaChannel_pre):
+    per_flow_controller : byte = 0  // 0 = DMA, 1 = peripheral
+    per_bus_port        : byte = 1  // 0 = AXI/AHB, 1 = AHB
+
+    regs   : ^DMA_Channel_TypeDef = nil
+    gregs  : ^DMA_TypeDef = nil
+    plli3  : ^SHwDmaLli3 = nil
+    dmanum : int = 1
+    rqnum  : uint = 0
+
+    func Init(admanum : int, achannel : int, arequest : int) -> bool ..
+    func Prepare(aistx : bool, aperiphaddr : pointer, aflags : uint):
+        istx = aistx
+        periphaddr = aperiphaddr
+    endfunc
+
+    func Enabled() -> bool:
+        use *
+        return regs.CCR & DMA_CCR_EN <> 0
+    endfunc
+
+    func Active() -> bool:  return Enabled();  endfunc
+
+    // The block counter reports bytes, independent of the transfer width.
+    func Remaining() -> uint:
+        use *
+        return regs.CBR1 & DMA_CBR1_BNDT
+    endfunc
+
+    func ClearIrqFlag():
+        regs.CFCR = 0x7F00  // Clear all interrupt flags (bits 8..14).
+    endfunc
+    func Disable() ..
+    func Enable():
+        use *
+        regs.CCR |= DMA_CCR_EN  // EN: Start the channel
+    endfunc
+
+    func PrepareTransfer(axfer : ref SHwDmaTransfer) ..
+    func StartPreparedTransfer():  Enable();  endfunc
+endobject
+
+implementation
+
+// All 32 nodes must be in DMA-accessible RAM and inside one 64 KiB window.
+var hwdma_lli_block : [32] SHwDmaLli3 [[section('.bss_RAM2'), align(1024)]]
+
+func OHwDmaChannel_impl.Init(admanum : int, achannel : int, arequest : int) -> bool:
+    use *
+    initialized = false
+    if achannel < 0 or achannel > 15:
+        return false
+    endif
+    if admanum == HWDMA_GPDMA:
+        RCC.AHB1ENR |= RCC_AHB1ENR_GPDMA1EN
+        gregs = GPDMA1
+        regs = ^DMA_Channel_TypeDef(GPDMA1_Channel0_BASE + achannel * (GPDMA1_Channel1_BASE - GPDMA1_Channel0_BASE))
+    elif admanum == HWDMA_HPDMA:
+        RCC.AHB5ENR |= RCC_AHB5ENR_HPDMA1EN
+        gregs = HPDMA1
+        regs = ^DMA_Channel_TypeDef(HPDMA1_Channel0_BASE + achannel * (HPDMA1_Channel1_BASE - HPDMA1_Channel0_BASE))
+    else:
+        return false
+    endif
+
+    dmanum = admanum
+    chnum = achannel
+    rqnum = arequest & DMA_CTR2_REQSEL  // REQSEL(7): Hardware request selection
+    plli3 = %hwdma_lli_block[dmanum * 16 + achannel]
+    Disable()
+    // DMA channel control register (CCR), static configuration.
+    regs.CCR = (0
+        | ((priority & 3) << DMA_CCR_PRIO_Pos)  // PRIO(2): Priority
+        | (0 << 17)                             // LAP: Linked list read port, 0 = AXI/AHB, 1 = AHB
+        | (0 << 0)                              // EN: Keep the channel disabled
+    )
+    regs.CLBAR = uint(plli3) & DMA_CLBAR_LBA  // LBA(16): Linked list base address (upper 16 bits)
+
+    // No special 2D addressing mode.
+    regs.CTR3 = 0
+    regs.CBR2 = 0
+    ClearIrqFlag()
+    Prepare(true, nil, 0)
+    initialized = true
+    return true
+endfunc
+
+func OHwDmaChannel_impl.Disable():
+    use *
+    if Enabled():
+        regs.CCR |= DMA_CCR_SUSP  // SUSP: Request suspend
+        // A transfer can finish while the suspend request is pending.
+        while Enabled() and regs.CSR & DMA_CSR_SUSPF == 0:
+        endwhile
+        regs.CCR |= DMA_CCR_RESET  // RESET: Reset the suspended channel
+        while Enabled():
+            // Wait until the reset finishes.
+        endwhile
+    endif
+endfunc
+
+func OHwDmaChannel_impl.PrepareTransfer(axfer : ref SHwDmaTransfer):
+    use *
+    Disable()
+    ClearIrqFlag()
+
+    var width : uint = 0
+    if   axfer.bytewidth == 2:  width = 1
+    elif axfer.bytewidth == 4:  width = 2
+    elif axfer.bytewidth == 8:  width = 3
+    endif
+
+    var flags : uint = axfer.flags
+    var sw : uint = width
+    var dw : uint = width
+    // DMA channel transfer register 1 (CTR1).
+    var tr1 : uint = (0
+        | (0 << 30)  // DAP: Destination bus port, 0 = AXI/AHB, 1 = AHB
+        | (0 << 28)  // DWX: Destination word exchange in 64-bit doublewords
+        | (0 << 27)  // DHX: Destination halfword exchange in 32-bit words
+        | (0 << 26)  // DBX: Destination byte exchange in 16-bit halfwords
+        | (0 << 20)  // DBL_1(6): Destination burst length minus 1
+        | (0 << 19)  // DINC: Destination increment, 0 = fixed (burst), 1 = continuous
+        | (0 << 16)  // DDW_LOG2(2): Destination data width (set below)
+        | (0 << 14)  // SAP: Source bus port, 0 = AXI/AHB, 1 = AHB
+        | (0 << 13)  // SBX: Source byte exchange in 16-bit halfwords
+        | (0 << 11)  // PAM(2): Padding/alignment for unequal widths, 0 = right aligned, zero padded
+        | (0 << 4)   // SBL_1(6): Source burst length minus 1
+        | (0 << 3)   // SINC: Source increment, 0 = fixed (burst), 1 = continuous
+        | (0 << 0)   // SDW_LOG2(2): Source data width (set below)
+    )
+
+    // DMA channel transfer register 2 (CTR2).
+    var tr2 : uint = (0
+        | (0 << 30)                                          // TCEM(2): Transfer complete event, 0 = block, 2 = LLI, 3 = channel
+        | (0 << 24)                                          // TRIGPOL(2): 0 = no trigger, 1 = rising edge, 2 = falling edge
+        | (0 << 16)                                          // TRIGSEL(6): Trigger event input selection
+        | (0 << 14)                                          // TRIGM(2): Trigger mode
+        | ((per_flow_controller & 1) << DMA_CTR2_PFREQ_Pos)  // PFREQ: Peripheral flow control
+        | (0 << 11)                                          // BREQ: 0 = one hardware request per burst, 1 = per block
+        | (0 << 10)                                          // DREQ: 0 = source hardware request, 1 = destination hardware request
+        | (0 << 9)                                           // SWREQ: Software request
+        | rqnum                                              // REQSEL(7): Hardware request selection
+    )
+    var src : uint = uint(axfer.srcaddr)
+    var dst : uint = uint(axfer.dstaddr)
+    if flags & DMATR_MEM_TO_MEM <> 0:
+        tr2 = DMA_CTR2_SWREQ  // SWREQ: Memory-to-memory software request
+        if flags & DMATR_NO_SRC_INC == 0:
+            tr1 |= DMA_CTR1_SINC
+        endif
+        if flags & DMATR_NO_DST_INC == 0:
+            tr1 |= DMA_CTR1_DINC
+        endif
+    elif istx:
+        dst = uint(periphaddr)
+        tr1 |= (per_bus_port & 1) << DMA_CTR1_DAP_Pos  // DAP: Destination bus port
+        tr2 |= DMA_CTR2_DREQ  // DREQ = 1: Destination hardware request
+        if flags & DMATR_PER32 <> 0:
+            dw = 2
+        endif
+        if flags & DMATR_NO_ADDR_INC == 0:
+            tr1 |= DMA_CTR1_SINC
+        endif
+    else:
+        src = uint(periphaddr)
+        tr1 |= (per_bus_port & 1) << DMA_CTR1_SAP_Pos  // SAP: Source bus port
+        if flags & DMATR_PER32 <> 0:
+            sw = 2
+        endif
+        if flags & DMATR_NO_ADDR_INC == 0:
+            tr1 |= DMA_CTR1_DINC
+        endif
+    endif
+
+    var bytecount : uint = (axfer.count << width) & DMA_CBR1_BNDT
+    regs.CSAR = src
+    regs.CDAR = dst
+    regs.CTR1 = (tr1
+        | (dw << DMA_CTR1_DDW_LOG2_Pos)  // DDW_LOG2(2): Destination width, 0 = 8, 1 = 16, 2 = 32, 3 = 64 bits (AXI only)
+        | (sw << DMA_CTR1_SDW_LOG2_Pos)  // SDW_LOG2(2): Source width, same encoding
+        )
+    regs.CTR2 = tr2
+    regs.CBR1 = bytecount  // BNDT(16): Block number of data bytes, no repeated 2D blocks
+
+    // DMA channel control register (CCR).
+    var ccr : uint = (0
+        | ((priority & 3) << DMA_CCR_PRIO_Pos)  // PRIO(2): Priority
+        | (0 << 17)                             // LAP: Linked list read port, 0 = AXI/AHB, 1 = AHB
+        | (0 << 14)                             // TOIE: Trigger overrun interrupt enable
+        | (0 << 13)                             // SUSPIE: Suspend interrupt enable
+        | (0 << 12)                             // USEIE: User setting error interrupt enable
+        | (0 << 11)                             // ULEIE: Update linked list error interrupt enable
+        | (0 << 10)                             // DTEIE: Data transfer error interrupt enable
+        | (0 << 9)                              // HTIE: Half transfer interrupt enable (set below)
+        | (0 << 8)                              // TCIE: Transfer complete interrupt enable (set below)
+        | (0 << 0)                              // EN: Keep the channel disabled until the transfer starts
+    )
+    if flags & DMATR_IRQ <> 0:
+        ccr |= DMA_CCR_TCIE  // TCIE: Transfer complete interrupt
+    endif
+    if flags & DMATR_IRQ_HALF <> 0:
+        ccr |= DMA_CCR_HTIE  // HTIE: Half transfer interrupt
+    endif
+    regs.CCR = ccr
+
+    if flags & DMATR_CIRCULAR <> 0:
+        // Reload the byte count, incrementing address(es), then the self-link.
+        // DMA channel linked list register (CLLR).
+        var link : uint = (0
+            | DMA_CLLR_UB1                 // UB1: Update/load CBR1 (byte count)
+            | DMA_CLLR_ULL                 // ULL: Update/load CLLR (next link)
+            | (uint(plli3) & DMA_CLLR_LA)  // LA(14): Word-aligned address in the 64 KiB linked list region
+            )
+        plli3.CBR = bytecount
+        if flags & DMATR_MEM_TO_MEM <> 0:
+            link |= (0
+                | DMA_CLLR_USA  // USA: Update/load CSAR (source address)
+                | DMA_CLLR_UDA  // UDA: Update/load CDAR (destination address)
+            )
+            plli3.SA_DA = src
+            plli3.NEXTLLI = dst
+            plli3.link_both = link
+        elif istx:
+            link |= DMA_CLLR_USA  // USA: Update/load CSAR (source address)
+            plli3.SA_DA = src
+            plli3.NEXTLLI = link
+        else:
+            link |= DMA_CLLR_UDA  // UDA: Update/load CDAR (destination address)
+            plli3.SA_DA = dst
+            plli3.NEXTLLI = link
+        endif
+        regs.CLLR = link
+    else:
+        regs.CLLR = 0  // No linked list usage
+    endif
+endfunc

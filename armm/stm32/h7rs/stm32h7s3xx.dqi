@@ -217,7 +217,7 @@ struct ADC_TypeDef:
     DIFSEL       : [[regrw]]  uint32
     CALFACT      : [[regrw]]  uint32
     RESERVED10   :            [4] uint32
-    |           : [[regrw]]  uint32
+    OR           : [[regrw]]  uint32
 endstruct
 
 struct ADC_Common_TypeDef:
@@ -514,7 +514,7 @@ struct DTS_TypeDef:
     SR           : [[regrw]]  uint32
     ITENR        : [[regrw]]  uint32
     ICIFR        : [[regrw]]  uint32
-    |           : [[regrw]]  uint32
+    OR           : [[regrw]]  uint32
 endstruct
 
 struct ETH_TypeDef:
@@ -1995,7 +1995,6 @@ const(uint32):
     RSSLIB_PFUNC_BASE    = 0x1FF1FD4C
 endconst
 
-const RSSLIB_PFUNC :? = ^RSSLIB_pFunc_TypeDef(RSSLIB_PFUNC_BASE)
 struct RSSLIB_DataProvisioningConf_t:
     Destination  :            uint32
     Size         :            uint32
@@ -2013,6 +2012,8 @@ struct RSSLIB_pFunc_TypeDef:
     JumpHDPLvl3  : [[regro]]  uint32
     GetProductState : [[regro]]  uint32
 endstruct
+
+const RSSLIB_PFUNC :? = ^RSSLIB_pFunc_TypeDef(RSSLIB_PFUNC_BASE)
 
 const ADC1         :? = ^ADC_TypeDef(ADC1_BASE)
 const ADC2         :? = ^ADC_TypeDef(ADC2_BASE)
