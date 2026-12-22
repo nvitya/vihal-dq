@@ -1,5 +1,5 @@
 use ^/platform
-use ^/core/pre/hwspi_pre  reexport
+use ^/core/hwspi_pre  reexport
 
 object OHwSpi_impl(OHwSpi_pre):
 public

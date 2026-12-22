@@ -1,4 +1,4 @@
-use ^/core/pre/hwpins_pre  reexport
+use ^/core/hwpins_pre  reexport
 
 func GpioPortEnable(aportnum : int) -> bool ..
 func PinSetup(aportnum : int, apinnum : int, flags : uint) -> bool ..

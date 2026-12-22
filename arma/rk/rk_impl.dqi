@@ -1,6 +1,6 @@
 // arma/rk/rk_impl.dqi
 
-const HWIMPL_ROOT : rostr = "\{DQ.PKGNAME}/arma/rk/impl"
+const HWIMPL_ROOT : rostr = "\{DQ.PKGNAME}/arma/rk"
 
 const HWCLK_IMPL    : rostr = "\{HWIMPL_ROOT}/hwclk_rk"
 const HWCLKCNT_IMPL : rostr = "\{HWIMPL_ROOT}/hwclkcnt_rk"

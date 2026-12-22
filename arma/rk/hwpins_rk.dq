@@ -1,4 +1,4 @@
-use ^/core/pre/hwpins_pre  reexport
+use ^/core/hwpins_pre  reexport
 
 const(uint32):
     PINNUM_A0  =  0

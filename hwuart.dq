@@ -1,10 +1,34 @@
 use ^/platform
 
 #ifdef HWUART_IMPL
+
     use {HWUART_IMPL}   reexport
-#else
-    use ^/core/noimpl/hwuart_noimpl  reexport
+
+#else  // default / dummy implementation
+
+    use ^/core/hwuart_pre  reexport
+
+    object OHwUart_impl(OHwUart_pre):
+
+        func Init(adevnum : int) -> bool:             return false;  endfunc
+        func TrySendChar(ach : byte) -> bool:         return false;  endfunc
+        func TryRecvChar(rch : refout byte) -> bool:  return false;  endfunc
+        func SendFinished() -> bool:                  return true;   endfunc
+        func SetTransmit(atransmit : bool):  // for single wire mode only
+        endfunc
+
+        // Dma
+    /*
+        func DmaAssign(istx : bool, admach : ^OHwDmaChannel):              endfunc
+        func DmaStartSend(THwDmaTransfer * axfer) -> bool:  return false;  endfunc
+        func DmaStartRecv(THwDmaTransfer * axfer) -> bool:  return false;  endfunc
+        func DmaSendCompleted() -> bool:                    return true;   endfunc
+        func DmaRecvCompleted() -> bool:                    return false;  endfunc
+    */
+    endobject
+
 #endif
+
 
 object OHwUart(OHwUart_impl):
 

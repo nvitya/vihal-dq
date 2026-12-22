@@ -1,6 +1,6 @@
 
 use ^/platform
-use ^/core/pre/hwcan_pre  reexport
+use ^/core/hwcan_pre  reexport
 
 object OHwCan_impl(OHwCan_pre):
 

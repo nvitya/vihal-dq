@@ -2,7 +2,7 @@
 
 // included from stm32_mcus.dqi
 
-const HWIMPL_ROOT : rostr = "\{DQ.PKGNAME}/armm/stm32/impl"
+const HWIMPL_ROOT : rostr = "\{DQ.PKGNAME}/armm/stm32"
 
 const HWCLK_IMPL    : rostr = "\{HWIMPL_ROOT}/hwclk_stm32"
 const HWCLKCNT_IMPL : rostr = "\{HWIMPL_ROOT}/hwclkcnt_stm32"

@@ -1,9 +1,18 @@
 use ^/platform
 
 #ifdef HWCLKCNT_IMPL
+
     use {HWCLKCNT_IMPL}   reexport
-#else
-    use ^/core/noimpl/hwclkcnt_noimpl  reexport
+
+#else  // default / dummy implementation
+
+	func ClockCnt() -> uint32  [[inline]]:
+		return 0
+	endfunc
+
+	func ClockCntInit():
+	endfunc
+
 #endif
 
 func DelayClocks(aclocks : uint):
