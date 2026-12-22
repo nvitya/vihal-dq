@@ -1,0 +1,269 @@
+/* -----------------------------------------------------------------------------
+ * This file is a part of the NVCM project: https://github.com/nvitya/nvcm
+ * Copyright (c) 2018 Viktor Nagy, nvitya
+ *
+ * This software is provided 'as-is', without any express or implied warranty.
+ * In no event will the authors be held liable for any damages arising from
+ * the use of this software. Permission is granted to anyone to use this
+ * software for any purpose, including commercial applications, and to alter
+ * it and redistribute it freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software. If you use this software in
+ *    a product, an acknowledgment in the product documentation would be
+ *    appreciated but is not required.
+ *
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.
+ *
+ * 3. This notice may not be removed or altered from any source distribution.
+ * --------------------------------------------------------------------------- */
+// DQ adaptation of VIHAL hwintflash.h
+
+use ^/platform
+use print
+
+#ifdef HWINTFLASH_IMPL
+
+    use {HWINTFLASH_IMPL} reexport
+
+#else  // default implementation
+
+    use ^/core/hwintflash_pre reexport
+
+    #warning "hwintflash is not implemented"
+
+    object OHwIntFlash_impl(OHwIntFlash_pre):
+    public  // mandatory
+        func HwInit() -> bool:  return false;  endfunc
+
+        func EraseSize(aaddress : uint32) -> uint32:  return 4096;  endfunc
+
+        func CmdEraseBlock():  endfunc
+        func CmdWritePage():  endfunc
+        func CmdClearPageBuffer():  endfunc
+        func CmdFinished() -> bool:  return true;  endfunc
+    endobject
+
+#endif
+
+object OHwIntFlash(OHwIntFlash_impl):
+public
+    func Init() -> bool ..
+
+    func WaitForComplete() ..
+
+    func TraceFlashInfo() ..
+
+    func StartEraseMem(aaddr : uint32, alen : uint32) -> bool ..  // aaddr must be block aligned!
+    func StartWriteMem(aaddr : uint32, asrcptr : pointer, alen : uint32) -> bool ..  // alen, aaddr must be 4 aligned
+
+    // This function includes automatic compare and erase:
+    // Intended for self-flashing RAM applications
+    func StartCopyMem(aaddr : uint32, asrcptr : pointer, alen : uint32) -> bool ..  // aaddr must be block aligned!
+
+    #ifndef HWINTFLASH_OWN_RUN
+    func Run() ..
+    #endif
+private
+    func BeginOperation(op : int, aaddr : uint32, asrcptr : pointer, alen : uint32) -> bool ..
+endobject
+
+var hwintflash <- OHwIntFlash()
+
+implementation
+
+func OHwIntFlash.Init() -> bool:
+    initialized = false
+    if not HwInit():
+        return false
+    endif
+    pagemask = pagesize - 1
+    completed = true
+    initialized = true
+    return true
+endfunc
+
+func OHwIntFlash.TraceFlashInfo():
+    use *
+    PrintLn("Internal Flash = {} k, erase = {}, page = {}", [bytesize >> 10, EraseSize(start_address + (bytesize >> 1)), pagesize])
+endfunc
+
+func OHwIntFlash.WaitForComplete():
+    while not completed:
+        Run()
+    endwhile
+endfunc
+
+func OHwIntFlash.StartEraseMem(aaddr : uint32, alen : uint32) -> bool:
+    use *
+    return BeginOperation(INTFLASH_STATE_ERASE, aaddr, nil, alen)
+endfunc
+
+func OHwIntFlash.StartWriteMem(aaddr : uint32, asrcptr : pointer, alen : uint32) -> bool:
+    use *
+    return BeginOperation(INTFLASH_STATE_WRITEMEM, aaddr, asrcptr, alen)
+endfunc
+
+func OHwIntFlash.StartCopyMem(aaddr : uint32, asrcptr : pointer, alen : uint32) -> bool:
+    use *
+    return BeginOperation(INTFLASH_STATE_COPY, aaddr, asrcptr, alen)
+endfunc
+
+func OHwIntFlash.BeginOperation(op : int, aaddr : uint32, asrcptr : pointer, alen : uint32) -> bool:
+    use *
+    if not initialized:
+        errorcode = INTFLASH_ERROR_NOTINIT
+        completed = true
+        return false
+    endif
+    var mask : uint32 = 3
+    if op <> INTFLASH_STATE_WRITEMEM:
+        var blockmask : uint32 = EraseSize(aaddr) - 1
+        if (aaddr & blockmask) <> 0:
+            errorcode = INTFLASH_ERROR_ADDRESS
+            return false
+        endif
+        if op == INTFLASH_STATE_ERASE:
+            mask = blockmask
+        endif
+    endif
+    if not completed:
+        errorcode = INTFLASH_ERROR_BUSY
+        return false
+    endif
+
+    address = aaddr & 0xFFFFFFFC
+    length = (alen + mask) & ~mask
+    srcaddr = ^uint32(asrcptr)
+    dstaddr = ^uint32(uint(address))
+    state = op
+    phase = 0
+    completed = false
+    Run()
+    return true
+endfunc
+
+#ifndef HWINTFLASH_OWN_RUN
+
+func OHwIntFlash.Run():
+    use *
+    if state == 0:
+        return
+    endif
+    if phase == 0:
+        errorcode = 0
+        remaining = length
+        phase = 1
+    endif
+
+    // Process one erase block at a time. Plain writes need no erase or comparison.
+    if phase == 1:
+        if state == INTFLASH_STATE_WRITEMEM:
+            ebchunk = remaining
+        else:
+            ebchunk = EraseSize(address)
+            if ebchunk > remaining:
+                ebchunk = remaining
+            endif
+        endif
+        ebremaining = ebchunk
+        if state == INTFLASH_STATE_ERASE:
+            CmdEraseBlock()
+            phase = 2
+            return
+        endif
+
+        if state == INTFLASH_STATE_COPY:
+            var src : ^uint32 = srcaddr
+            var dst : ^uint32 = dstaddr
+            var limit : ^uint32 = src + (ebchunk >> 2)
+            var identical : bool = true
+            while src < limit:
+                if src^ <> dst^:
+                    identical = false
+                    // A zero bit cannot be programmed back to one without erasing.
+                    if (src^ & dst^) <> src^:
+                        CmdEraseBlock()
+                        phase = 4
+                        return
+                    endif
+                endif
+                ++src
+                ++dst
+            endwhile
+            if identical:
+                srcaddr = src
+                dstaddr = dst
+                address += ebchunk
+                phase = 10
+                return
+            endif
+        endif
+        phase = 6
+    endif
+
+    if phase == 2 or phase == 4:
+        if not CmdFinished():
+            return
+        endif
+        if phase == 2:
+            address += ebchunk
+            phase = 10
+        else:
+            phase = 6
+        endif
+    endif
+
+    if phase == 8:
+        if not CmdFinished():
+            return
+        endif
+        address += chunksize
+        ebremaining -= chunksize
+        if ebremaining > 0:
+            phase = 6
+        else:
+            phase = 10
+        endif
+    endif
+
+    if phase == 6:
+        chunksize = pagesize - (address & pagemask)
+        if chunksize > ebremaining:
+            chunksize = ebremaining
+        endif
+        if chunksize <> pagesize:
+            CmdClearPageBuffer()
+        endif
+        phase = 7
+        return
+    endif
+
+    if phase == 7:
+        if (chunksize <> pagesize or state == INTFLASH_STATE_WRITEMEM) and not CmdFinished():
+            return
+        endif
+        var limit : ^uint32 = srcaddr + (chunksize >> 2)
+        while srcaddr < limit:
+            dstaddr^ = srcaddr^
+            ++dstaddr
+            ++srcaddr
+        endwhile
+        CmdWritePage()
+        phase = 8
+        return
+    endif
+
+    if phase == 10:
+        remaining -= ebchunk
+        if remaining > 0:
+            phase = 1
+        else:
+            completed = true
+            state = 0
+        endif
+    endif
+endfunc
+
+#endif

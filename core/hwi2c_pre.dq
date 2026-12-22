@@ -1,0 +1,132 @@
+/* -----------------------------------------------------------------------------
+ * This file is a part of the VIHAL project: https://github.com/nvitya/vihal
+ * Copyright (c) 2021 Viktor Nagy, nvitya
+ *
+ * This software is provided 'as-is', without any express or implied warranty.
+ * In no event will the authors be held liable for any damages arising from
+ * the use of this software. Permission is granted to anyone to use this
+ * software for any purpose, including commercial applications, and to alter
+ * it and redistribute it freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software. If you use this software in
+ *    a product, an acknowledgment in the product documentation would be
+ *    appreciated but is not required.
+ *
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.
+ *
+ * 3. This notice may not be removed or altered from any source distribution.
+ * --------------------------------------------------------------------------- */
+// DQ adaptation of VIHAL hwi2c.h
+
+use ^/hwdma
+use ^/hwerrors reexport
+
+const ERR_I2C_BASE                 : int = 0x10000
+const ERR_I2C_ACK                  : int = (ERR_I2C_BASE + 1)
+const ERR_I2C_ARBLOST              : int = (ERR_I2C_BASE + 2)
+const ERR_I2C_BUS                  : int = (ERR_I2C_BASE + 3)
+const ERR_I2C_OVERRUN              : int = (ERR_I2C_BASE + 4)
+const ERR_I2C_UNDERRUN             : int = ERR_I2C_OVERRUN
+const ERR_I2C_OVRUDR               : int = ERR_I2C_OVERRUN
+
+const I2CEX_0                      : uint = 0x00000000  // do not send extra data
+const I2CEX_1                      : uint = 0x01000000  // send 1 extra byte
+const I2CEX_2                      : uint = 0x02000000  // send 2 extra bytes
+const I2CEX_3                      : uint = 0x03000000  // send 3 extra bytes
+const I2CEX_MASK                   : uint = 0x03000000
+
+type FI2cCallback = func(obj : pointer, arg : pointer)
+
+// Zero-initialize transactions before first use to leave the callback unset.
+struct SI2cTransaction:
+    completed        : bool
+    iswrite          : uint8  // 0 = read, 1 = write
+    address          : uint8
+    error            : int
+
+    extra            : uint32
+    dataptr          : ^uint8
+    datalen          : uint
+
+    callback         : FI2cCallback
+    callbackobj      : pointer
+    callbackarg      : pointer
+
+    next             : ^SI2cTransaction
+endstruct
+
+object OHwI2c_pre:
+public  // settings
+    initialized      : bool = false
+
+    devnum           : int = -1
+    speed            : uint = 100000  // default speed = 100 kHz
+
+public  // DMA
+    txdma            : OHwDmaChannel = nil
+    rxdma            : OHwDmaChannel = nil
+
+    xfer             : SHwDmaTransfer
+
+public  // run state
+    istx             : bool = false
+    dmaused          : bool = false
+    dataptr          : ^uint8 = nil
+    datalen          : uint = 0
+    remainingbytes   : uint = 0
+
+    trastate         : int = 0  // transaction state
+
+    curtra           : ^SI2cTransaction = nil
+
+    func StartWrite(atra : ^SI2cTransaction, aaddr : uint8, aextra : uint32, dataptr : pointer, len : uint) ..
+    func StartRead(atra : ^SI2cTransaction, aaddr : uint8, aextra : uint32, dataptr : pointer, len : uint) ..
+
+    func AddTransaction(atra : ^SI2cTransaction) -> bool ..  // returns false if already added
+endobject
+
+implementation
+
+func OHwI2c_pre.AddTransaction(atra : ^SI2cTransaction) -> bool:
+    if curtra == nil:
+        curtra = atra
+    else:
+        var tail : ^SI2cTransaction = curtra
+        while tail.next <> nil:
+            if tail == atra:
+                return false
+            endif
+            tail = tail.next
+        endwhile
+        if tail == atra:
+            return false
+        endif
+        tail.next = atra
+    endif
+    atra.completed = false
+    atra.error = 0
+    atra.next = nil
+    return true
+endfunc
+
+func OHwI2c_pre.StartWrite(atra : ^SI2cTransaction, aaddr : uint8, aextra : uint32, dataptr : pointer, len : uint):
+    if AddTransaction(atra):
+        atra.iswrite = 1
+        atra.address = aaddr
+        atra.extra = aextra
+        atra.dataptr = ^uint8(dataptr)
+        atra.datalen = len
+    endif
+endfunc
+
+func OHwI2c_pre.StartRead(atra : ^SI2cTransaction, aaddr : uint8, aextra : uint32, dataptr : pointer, len : uint):
+    if AddTransaction(atra):
+        atra.iswrite = 0
+        atra.address = aaddr
+        atra.extra = aextra
+        atra.dataptr = ^uint8(dataptr)
+        atra.datalen = len
+    endif
+endfunc

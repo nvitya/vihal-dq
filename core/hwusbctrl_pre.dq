@@ -1,0 +1,77 @@
+/* -----------------------------------------------------------------------------
+ * This file is a part of the NVCM project: https://github.com/nvitya/nvcm
+ * Copyright (c) 2018 Viktor Nagy, nvitya
+ *
+ * This software is provided 'as-is', without any express or implied warranty.
+ * In no event will the authors be held liable for any damages arising from
+ * the use of this software. Permission is granted to anyone to use this
+ * software for any purpose, including commercial applications, and to alter
+ * it and redistribute it freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software. If you use this software in
+ *    a product, an acknowledgment in the product documentation would be
+ *    appreciated but is not required.
+ *
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.
+ *
+ * 3. This notice may not be removed or altered from any source distribution.
+ * --------------------------------------------------------------------------- */
+// DQ adaptation of VIHAL hwusbctrl.h
+
+const HWUSB_EP_TYPE_CONTROL        : uint = 0x0001
+const HWUSB_EP_TYPE_INTERRUPT      : uint = 0x0002
+const HWUSB_EP_TYPE_BULK           : uint = 0x0003
+const HWUSB_EP_TYPE_ISO            : uint = 0x0004
+const HWUSB_EP_TYPE_MASK           : uint = 0x0007
+
+// Error codes
+const USBERR_INVALID_EP            : int = -1
+const USBERR_INVALID_BUFFER_SIZE   : int = -2  // must be dividible by 2
+const USBERR_BUFFER_TOO_SMALL      : int = -3
+const USBERR_TX_OVERWRITE          : int = -4  // there were remaining data in the tx buffer
+
+object OHwUsbCtrl_pre ..
+
+object OHwUsbEndpoint_pre:
+public
+    usbctrl          : OHwUsbCtrl_pre = nil
+
+    index            : uint8 = 0xFF  // will be set later
+
+    dir_htod         : bool = false
+    iscontrol        : bool = false
+    send_zero_state  : uint8 = 0  // if a data with maxlength is sent then automatically send a zero packet
+
+    maxlen           : uint16 = 0
+
+    attr             : uint32 = 0
+
+    func CheckZeroPacketSending(asendlen : uint, alastsegment : bool = true):
+        use *
+        send_zero_state = 0
+        if (attr & HWUSB_EP_TYPE_MASK) <> HWUSB_EP_TYPE_CONTROL and asendlen == maxlen and alastsegment:
+            send_zero_state = 1
+        endif
+    endfunc
+endobject
+
+object OHwUsbCtrl_pre:
+public  // parameters
+    devnum           : int = 0  // on stm32 0 = OTG_HS, 1 = OTG_FS
+    highspeed        : bool = false
+    epalloc_bidir    : bool = false
+    epalloc_bidir_commontype : bool = false
+
+public
+    initialized      : bool = false
+
+    func HandleReset() [[virtual]]:  endfunc
+    func GetEndPoint(epid : uint8) -> OHwUsbEndpoint_pre [[virtual]]:  return nil;  endfunc
+    func SetPullUp(aenable : bool) [[virtual]]:  endfunc
+    func HandleEpTransferEvent(epid : uint8, htod : bool) -> bool [[virtual]]:  return false;  endfunc
+
+public
+    double_ctrl_ack  : bool = false  // some ATSAM devices require to send the ACK twice (for DATA1)
+endobject

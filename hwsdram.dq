@@ -1,0 +1,91 @@
+/* -----------------------------------------------------------------------------
+ * This file is a part of the NVCM project: https://github.com/nvitya/nvcm
+ * Copyright (c) 2018 Viktor Nagy, nvitya
+ *
+ * This software is provided 'as-is', without any express or implied warranty.
+ * In no event will the authors be held liable for any damages arising from
+ * the use of this software. Permission is granted to anyone to use this
+ * software for any purpose, including commercial applications, and to alter
+ * it and redistribute it freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software. If you use this software in
+ *    a product, an acknowledgment in the product documentation would be
+ *    appreciated but is not required.
+ *
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.
+ *
+ * 3. This notice may not be removed or altered from any source distribution.
+ * --------------------------------------------------------------------------- */
+// DQ adaptation of VIHAL hwsdram.h
+
+use ^/platform
+use ^/hwclkcnt
+
+#ifdef HWSDRAM_IMPL
+
+    use {HWSDRAM_IMPL} reexport
+
+#else  // default implementation
+
+    use ^/core/hwsdram_pre reexport
+
+    #warning "hwsdram is not implemented"
+
+    object OHwSdram_impl(OHwSdram_pre):
+    public  // mandatory
+        func InitHw() -> bool:  return false;  endfunc
+
+        func Cmd_ClockEnable():  endfunc
+        func Cmd_AllBankPrecharge():  endfunc
+        func Cmd_AutoRefresh(acount : int):  endfunc
+        func Cmd_LoadModeRegister(aregvalue : uint16):  endfunc
+        func Cmd_LoadExtModeRegister(aregvalue : uint16):  endfunc
+        func SetNormalMode():  endfunc
+        func SetRefreshTime(atime_ns : uint32):  endfunc
+    endobject
+
+#endif
+
+object OHwSdram(OHwSdram_impl):
+public
+    func Init() -> bool ..
+endobject
+
+var hwsdram <- OHwSdram()
+
+implementation
+
+func OHwSdram.Init() -> bool:
+    use *
+    initialized = false
+    PrepareParams()
+    if not InitHw():
+        return false
+    endif
+
+    DelayMicros(200)
+    Cmd_ClockEnable()
+    Cmd_AllBankPrecharge()
+    DelayMicros(200)
+    Cmd_AutoRefresh(8)
+
+    var mode : uint16 = 0
+    if burst_length >= 128:
+        mode = 7
+    elif burst_length > 4 and burst_length <= 8:
+        mode = 3
+    elif burst_length > 2 and burst_length <= 4:
+        mode = 2
+    elif burst_length == 2:
+        mode = 1
+    endif
+    mode = mode | ((burst_type & 1) << 3) | ((cas_latency & 3) << 4) | (uint16(write_burst_mode) << 9)
+    Cmd_LoadModeRegister(mode)
+    DelayMicros(300)
+    SetNormalMode()
+    SetRefreshTime(refresh_time_ns)
+    initialized = true
+    return true
+endfunc

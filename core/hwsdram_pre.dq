@@ -1,0 +1,72 @@
+/* -----------------------------------------------------------------------------
+ * This file is a part of the NVCM project: https://github.com/nvitya/nvcm
+ * Copyright (c) 2018 Viktor Nagy, nvitya
+ *
+ * This software is provided 'as-is', without any express or implied warranty.
+ * In no event will the authors be held liable for any damages arising from
+ * the use of this software. Permission is granted to anyone to use this
+ * software for any purpose, including commercial applications, and to alter
+ * it and redistribute it freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software. If you use this software in
+ *    a product, an acknowledgment in the product documentation would be
+ *    appreciated but is not required.
+ *
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.
+ *
+ * 3. This notice may not be removed or altered from any source distribution.
+ * --------------------------------------------------------------------------- */
+// DQ adaptation of VIHAL hwsdram.h
+
+use ^/platform
+
+object OHwSdram_pre:
+public  // controller settings
+    initialized      : bool = false
+    address          : uint32 = 0x80000000
+
+public  // calculated values
+    byte_size        : uint32 = 0  // will be calculated
+    bank1_offset     : uint32 = 0
+    refresh_time_ns  : uint32 = 15625
+
+public  // settings
+    row_bits         : uint8 = 13
+    column_bits      : uint8 = 9
+    bank_count       : uint8 = 4
+    cas_latency      : uint8 = 3
+    data_bus_width   : uint8 = 16
+
+    refresh_period_ns : uint32 = 64000000  // usually 64 ms
+
+    row_precharge_delay : uint8 = 3  // TRP
+    row_to_column_delay : uint8 = 3  // TRCD
+    recovery_delay   : uint8 = 2  // TWR
+    row_cycle_delay  : uint8 = 9  // TRC
+    active_to_precharge_delay : uint8 = 6  // TRAS
+    exit_self_refresh_delay : uint8 = 10  // TXSR
+
+public  // SDRAM IC settings
+    burst_length     : uint8 = 1  // valid: 1, 2, 3, 8,  128 = full page
+    burst_type       : uint8 = 0  // 0 = sequential, 1 = interleaved
+    write_burst_mode : uint8 = 0  // 0 = burst_length, 1 = single location
+
+public
+
+    func PrepareParams() ..
+endobject
+
+implementation
+
+func OHwSdram_pre.PrepareParams():
+    use *
+    #ifdef HWSDRAM_ADDRESS
+        address = HWSDRAM_ADDRESS
+    #endif
+    var wordbytes : uint32 = data_bus_width >> 3
+    byte_size = (1 << (row_bits + column_bits)) * bank_count * wordbytes
+    bank1_offset = 1 << (row_bits + column_bits + wordbytes)
+    refresh_time_ns = refresh_period_ns div (1 << row_bits)
+endfunc

@@ -6,6 +6,8 @@ use ^/platform
 
 #else  // default / dummy implementation
 
+    #warning "hwclkcnt is not implemented"
+
 	func ClockCnt() -> uint32  [[inline]]:
 		return 0
 	endfunc

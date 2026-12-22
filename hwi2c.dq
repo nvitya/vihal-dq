@@ -1,0 +1,83 @@
+/* -----------------------------------------------------------------------------
+ * This file is a part of the VIHAL project: https://github.com/nvitya/vihal
+ * Copyright (c) 2021 Viktor Nagy, nvitya
+ *
+ * This software is provided 'as-is', without any express or implied warranty.
+ * In no event will the authors be held liable for any damages arising from
+ * the use of this software. Permission is granted to anyone to use this
+ * software for any purpose, including commercial applications, and to alter
+ * it and redistribute it freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software. If you use this software in
+ *    a product, an acknowledgment in the product documentation would be
+ *    appreciated but is not required.
+ *
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.
+ *
+ * 3. This notice may not be removed or altered from any source distribution.
+ * --------------------------------------------------------------------------- */
+// DQ adaptation of VIHAL hwi2c.h
+
+use ^/platform
+use ^/hwdma
+
+#ifdef HWI2C_IMPL
+
+    use {HWI2C_IMPL} reexport
+
+#else  // default implementation
+
+    use ^/core/hwi2c_pre reexport
+
+    #warning "hwi2c is not implemented"
+
+    object OHwI2c_impl(OHwI2c_pre):
+    public  // mandatory
+        func Init(adevnum : int) -> bool:  return false;  endfunc
+
+        func DmaAssign(istx : bool, admach : OHwDmaChannel):  endfunc
+
+        func RunTransaction():
+            use *
+            if curtra <> nil:
+                curtra.error = HWERR_NOTIMPL
+                curtra.completed = true
+            endif
+        endfunc
+    endobject
+
+#endif
+
+object OHwI2c(OHwI2c_impl):
+public
+    func WaitFinish(atra : ^SI2cTransaction) ..
+    func Run() ..
+endobject
+
+implementation
+
+func OHwI2c.WaitFinish(atra : ^SI2cTransaction):
+    while not atra.completed:
+        Run()
+    endwhile
+endfunc
+
+func OHwI2c.Run():
+    if curtra == nil:
+        return
+    endif
+    if not curtra.completed:
+        RunTransaction()
+    endif
+    if curtra.completed:
+        // Dequeue before invoking the callback so it can reuse this transaction.
+        var done : ^SI2cTransaction = curtra
+        curtra = done.next
+        trastate = 0
+        if done.callback <> nil:
+            done.callback(done.callbackobj, done.callbackarg)
+        endif
+    endif
+endfunc

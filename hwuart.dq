@@ -18,13 +18,11 @@ use ^/platform
         endfunc
 
         // Dma
-    /*
-        func DmaAssign(istx : bool, admach : ^OHwDmaChannel):              endfunc
-        func DmaStartSend(THwDmaTransfer * axfer) -> bool:  return false;  endfunc
-        func DmaStartRecv(THwDmaTransfer * axfer) -> bool:  return false;  endfunc
+        func DmaAssign(istx : bool, admach : OHwDmaChannel):              endfunc
+        func DmaStartSend(axfer : ref SHwDmaTransfer) -> bool:  return false;  endfunc
+        func DmaStartRecv(axfer : ref SHwDmaTransfer) -> bool:  return false;  endfunc
         func DmaSendCompleted() -> bool:                    return true;   endfunc
         func DmaRecvCompleted() -> bool:                    return false;  endfunc
-    */
     endobject
 
 #endif

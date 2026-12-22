@@ -8,6 +8,8 @@ use ^/platform
 
     use ^/core/hwpwm_pre  reexport
 
+    #warning "hwpwm is not implemented"
+
     object OHwPwmChannel_impl(OHwPwmChannel_pre):
         func Init(adevnum : int, chnum : int) -> bool:  // might vary from hw to hw
             return false

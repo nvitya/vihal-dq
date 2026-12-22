@@ -1,0 +1,106 @@
+/* -----------------------------------------------------------------------------
+ * This file is a part of the VIHAL project: https://github.com/nvitya/vihal
+ * Copyright (c) 2021 Viktor Nagy, nvitya
+ *
+ * This software is provided 'as-is', without any express or implied warranty.
+ * In no event will the authors be held liable for any damages arising from
+ * the use of this software. Permission is granted to anyone to use this
+ * software for any purpose, including commercial applications, and to alter
+ * it and redistribute it freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software. If you use this software in
+ *    a product, an acknowledgment in the product documentation would be
+ *    appreciated but is not required.
+ *
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.
+ *
+ * 3. This notice may not be removed or altered from any source distribution.
+ * --------------------------------------------------------------------------- */
+// DQ adaptation of VIHAL hwuscounter.h
+
+use ^/platform
+use ^/hwclkcnt
+
+#ifdef HWUSCOUNTER_IMPL
+
+    use {HWUSCOUNTER_IMPL} reexport
+
+#else  // default implementation
+
+    use ^/core/hwuscounter_pre reexport
+
+    #warning "hwuscounter is not implemented"
+
+    object OHwUsCounter_impl(OHwUsCounter_pre):
+    public  // mandatory
+        func Init() -> bool ..
+        func Get32() -> uint32 ..
+        func Get64() -> uint64 ..  // SW extended to 64-bit, it must be called at least every half an hour
+    protected
+        cnt32            : uint32
+        last_clkcnt_ud   : uint32  // last microseconds clock counter (without remainder)
+        clocks_per_us    : uint32
+
+        cnt32_prev       : uint32 = 0
+        cnt64_high       : uint64 = 0
+    endobject
+
+#endif
+
+object OHwUsCounter(OHwUsCounter_impl):
+endobject
+
+var uscounter <- OHwUsCounter()
+
+func micros() -> uint32 [[inline]]:
+    return uscounter.Get32()
+endfunc
+
+func micros64() -> uint64 [[inline]]:
+    return uscounter.Get64()
+endfunc
+
+implementation
+
+#ifndef HWUSCOUNTER_IMPL
+
+func OHwUsCounter_impl.Init() -> bool:
+    use *
+    ClockCntInit()
+    clocks_per_us = SystemCoreClock div 1000000
+    initialized = clocks_per_us <> 0
+    if not initialized:
+        return false
+    endif
+    last_clkcnt_ud = ClockCnt()
+    last_clkcnt_ud -= (last_clkcnt_ud rem clocks_per_us)
+    cnt32 = 0
+    cnt32_prev = 0
+    cnt64_high = 0
+    return true
+endfunc
+
+func OHwUsCounter_impl.Get32() -> uint32:
+    use *
+    if not initialized:
+        return 0
+    endif
+    var elapsed_clocks : uint32 = ClockCnt() - last_clkcnt_ud
+    var elapsed_us : uint32 = elapsed_clocks div clocks_per_us
+    cnt32 += elapsed_us
+    last_clkcnt_ud += elapsed_us * clocks_per_us
+    return cnt32
+endfunc
+
+func OHwUsCounter_impl.Get64() -> uint64:
+    var current : uint32 = Get32()
+    if current < cnt32_prev:
+        cnt64_high += 0x100000000
+    endif
+    cnt32_prev = current
+    return cnt64_high + current
+endfunc
+
+#endif

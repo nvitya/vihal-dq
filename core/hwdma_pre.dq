@@ -1,0 +1,51 @@
+/* -----------------------------------------------------------------------------
+ * This file is a part of the VIHAL project: https://github.com/nvitya/vihal
+ * Copyright (c) 2021 Viktor Nagy, nvitya
+ *
+ * This software is provided 'as-is', without any express or implied warranty.
+ * In no event will the authors be held liable for any damages arising from
+ * the use of this software. Permission is granted to anyone to use this
+ * software for any purpose, including commercial applications, and to alter
+ * it and redistribute it freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software. If you use this software in
+ *    a product, an acknowledgment in the product documentation would be
+ *    appreciated but is not required.
+ *
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.
+ *
+ * 3. This notice may not be removed or altered from any source distribution.
+ * --------------------------------------------------------------------------- */
+// DQ adaptation of VIHAL hwdma.h
+
+// DMA Transfer Flags
+
+const DMATR_NO_ADDR_INC            : uint = 0x0003  // do not increment SRC and DST ADDRESS
+const DMATR_NO_SRC_INC             : uint = 0x0001
+const DMATR_NO_DST_INC             : uint = 0x0002
+const DMATR_MEM_TO_MEM             : uint = 0x0008
+const DMATR_IRQ                    : uint = 0x0010
+const DMATR_CIRCULAR               : uint = 0x0100  // not all HW supports it !
+const DMATR_BYTESWAP               : uint = 0x0200  // not all HW supports it !
+const DMATR_PER32                  : uint = 0x0400  // 32-bit peripheral register access for narrower data
+const DMATR_IRQ_HALF               : uint = 0x0800  // not all HW supports it
+
+struct SHwDmaTransfer:
+    srcaddr          : pointer
+    dstaddr          : pointer
+    bytewidth        : byte     // 1, 2 or 4
+    count            : uint32
+    flags            : uint32
+endstruct
+
+object OHwDmaChannel_pre:
+public
+    istx             : bool = false  // mem to periph ?
+    initialized      : bool = false
+    chnum            : int8 = -1
+    priority         : byte = 0
+    periphaddr       : pointer = nil
+endobject
+

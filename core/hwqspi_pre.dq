@@ -1,0 +1,116 @@
+/* -----------------------------------------------------------------------------
+ * This file is a part of the NVCM project: https://github.com/nvitya/nvcm
+ * Copyright (c) 2018 Viktor Nagy, nvitya
+ *
+ * This software is provided 'as-is', without any express or implied warranty.
+ * In no event will the authors be held liable for any damages arising from
+ * the use of this software. Permission is granted to anyone to use this
+ * software for any purpose, including commercial applications, and to alter
+ * it and redistribute it freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software. If you use this software in
+ *    a product, an acknowledgment in the product documentation would be
+ *    appreciated but is not required.
+ *
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.
+ *
+ * 3. This notice may not be removed or altered from any source distribution.
+ * --------------------------------------------------------------------------- */
+// DQ adaptation of VIHAL hwqspi.h
+
+use ^/hwdma
+use ^/hwerrors reexport
+
+// line format S = single line, M = multi line
+const QSPICM_SSS                   : uint = 0x00000000  // S command, S address + dummy, S data (default)
+const QSPICM_SSM                   : uint = 0x00040000  // S command, S address + dummy, M data
+const QSPICM_SMM                   : uint = 0x00060000  // S command, M address + dummy, M data
+const QSPICM_MMM                   : uint = 0x00070000  // M command, M address + dummy, M data
+const QSPICM_CMD_SMASK             : uint = 0x0000FFFF  // command byte mask
+const QSPICM_LN_MASK               : uint = 0x00070000
+const QSPICM_LN_SMASK              : uint = 0x07
+const QSPICM_LN_POS                : uint = 16
+const QSPICM_LN_DATA_POS           : uint = 18
+const QSPICM_LN_ADDR_POS           : uint = 17
+const QSPICM_LN_CMD_POS            : uint = 16
+const QSPICM_2B                    : uint = 0x00080000  // force 2-byte command (otherwise on second byte non-null)
+
+// Addres byte count
+const QSPICM_ADDR                  : uint = 0x00700000  // send address with the default size
+const QSPICM_ADDR0                 : uint = 0x00000000  // do not send address (default)
+const QSPICM_ADDR1                 : uint = 0x00100000
+const QSPICM_ADDR2                 : uint = 0x00200000
+const QSPICM_ADDR3                 : uint = 0x00300000
+const QSPICM_ADDR4                 : uint = 0x00400000
+const QSPICM_ADDR_MASK             : uint = 0x00700000
+const QSPICM_ADDR_SMASK            : uint = 0x07
+const QSPICM_ADDR_POS              : uint = 20
+
+// dummy cycle count (2 x [0-30])
+const QSPICM_DUMMYC                : uint = 0x1F000000  // send dummy cycles with the default size
+const QSPICM_DUMMYC0               : uint = 0x00000000  // do not send dummy (default)
+const QSPICM_DUMMYC2               : uint = 0x01000000  // 2 dummy cycles
+const QSPICM_DUMMYC4               : uint = 0x02000000  // 4 dummy cycles
+const QSPICM_DUMMYC6               : uint = 0x03000000  // 6 dummy cycles
+const QSPICM_DUMMYC8               : uint = 0x04000000  // 8 dummy cycles
+const QSPICM_DUMMYC10              : uint = 0x05000000  // 10 dummy cycles
+const QSPICM_DUMMYC12              : uint = 0x06000000  // 12 dummy cycles
+const QSPICM_DUMMYC14              : uint = 0x07000000  // 14 dummy cycles
+const QSPICM_DUMMYC16              : uint = 0x08000000  // 16 dummy cycles
+const QSPICM_DUMMYC18              : uint = 0x09000000  // 18 dummy cycles
+const QSPICM_DUMMYC20              : uint = 0x0A000000  // 20 dummy cycles
+const QSPICM_DUMMYC22              : uint = 0x0B000000  // 22 dummy cycles
+const QSPICM_DUMMYC24              : uint = 0x0C000000  // 24 dummy cycles
+const QSPICM_DUMMYC26              : uint = 0x0D000000  // 26 dummy cycles
+const QSPICM_DUMMYC28              : uint = 0x0E000000  // 28 dummy cycles
+const QSPICM_DUMMYC30              : uint = 0x0F000000  // 30 dummy cycles
+const QSPICM_DUMMYC_MASK           : uint = 0x1F000000
+const QSPICM_DUMMYC_SMASK          : uint = 0x1F
+const QSPICM_DUMMYC_POS            : uint = 24
+
+// mode bits
+const QSPICM_MODE                  : uint = 0x80000000  // send mode bits with the default size
+const QSPICM_MODE_POS              : uint = 31
+
+object OHwQspi_pre:
+public  // settings
+    initialized      : bool = false
+
+    idleclk_high     : bool = true
+    datasample_late  : bool = false
+
+    addrlen          : uint8 = 3  // default address byte count
+    modelen          : uint8 = 1  // mode bytes count
+    dummycycles      : uint8 = 8  // default dummy cycles = 1 byte
+    multi_line_count : uint8 = 2  // 4 = quad, 2 = dual mode, 8 = octal, 1 = disable multi line mode
+
+    speed            : uint32 = 8000000  // default speed = 8MHz
+
+    modedata         : uint32 = 0
+    dummydata        : uint32 = 0
+    device_size      : uint32 = 16 * 1024 * 1024
+    page_size        : uint32 = 0  // 0 = disabled, 1024 usually for PSRAM devices
+    cs_low_max_ns    : uint32 = 0  // 0 = disabled
+    cs_high_min_ns   : uint32 = 0  // 0 = disabled
+
+public  // Required HW resources
+    txdma            <- OHwDmaChannel()
+    rxdma            <- OHwDmaChannel()
+
+    xfer             : SHwDmaTransfer
+
+public  // run state
+    istx             : bool = false
+    dmaused          : bool = false
+    dataptr          : ^uint8 = nil
+    datalen          : uint32 = 0
+    remainingbytes   : uint32 = 0
+
+    busy             : bool = false
+
+public
+
+    func InitInterface() -> bool [[virtual]]:  return true;  endfunc
+endobject

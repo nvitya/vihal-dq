@@ -1,0 +1,34 @@
+/* -----------------------------------------------------------------------------
+ * This file is a part of the VIHAL project: https://github.com/nvitya/vihal
+ * Copyright (c) 2021 Viktor Nagy, nvitya
+ *
+ * This software is provided 'as-is', without any express or implied warranty.
+ * In no event will the authors be held liable for any damages arising from
+ * the use of this software. Permission is granted to anyone to use this
+ * software for any purpose, including commercial applications, and to alter
+ * it and redistribute it freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software. If you use this software in
+ *    a product, an acknowledgment in the product documentation would be
+ *    appreciated but is not required.
+ *
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.
+ *
+ * 3. This notice may not be removed or altered from any source distribution.
+ * --------------------------------------------------------------------------- */
+// DQ adaptation of VIHAL hwerrors.h
+
+const HWERR_OK                     : int = 0
+
+const HWERR_INVALID                : int = 1  // invalid / not existing hardware
+const HWERR_NOTINIT                : int = 2  // the device is not initialized
+const HWERR_TIMEOUT                : int = 3  // operation timed out
+const HWERR_NOTIMPL                : int = 4  // not implemented
+const HWERR_BUSY                   : int = 5  // unit busy
+const HWERR_UNKNOWN                : int = 6  // unknown hardware error
+const HWERR_READ                   : int = 7  // read error
+const HWERR_WRITE                  : int = 8  // write error
+const HWERR_ERASE                  : int = 9  // erase error
+const HWERR_PARAMS                 : int = 10  // invalid parameters

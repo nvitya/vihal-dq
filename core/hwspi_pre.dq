@@ -1,5 +1,6 @@
 use vihal/platform
 use vihal/hwpins
+use vihal/hwdma
 
 object OHwSpi_pre:
 public
@@ -21,7 +22,7 @@ public
 
     manualcspin      : OGpioPin = nil
 
-    //txdma            : ^THwDmaChannel = nil
-    //rxdma            : ^THwDmaChannel = nil
+    txdma            : OHwDmaChannel = nil
+    rxdma            : OHwDmaChannel = nil
 
 endobject

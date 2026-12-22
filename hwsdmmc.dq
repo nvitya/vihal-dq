@@ -1,0 +1,61 @@
+/* -----------------------------------------------------------------------------
+ * This file is a part of the VIHAL project: https://github.com/nvitya/vihal
+ * Copyright (c) 2021 Viktor Nagy, nvitya
+ *
+ * This software is provided 'as-is', without any express or implied warranty.
+ * In no event will the authors be held liable for any damages arising from
+ * the use of this software. Permission is granted to anyone to use this
+ * software for any purpose, including commercial applications, and to alter
+ * it and redistribute it freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software. If you use this software in
+ *    a product, an acknowledgment in the product documentation would be
+ *    appreciated but is not required.
+ *
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.
+ *
+ * 3. This notice may not be removed or altered from any source distribution.
+ * --------------------------------------------------------------------------- */
+// DQ adaptation of VIHAL hwsdmmc.h
+
+use ^/platform
+
+#ifdef HWSDMMC_IMPL
+
+    use {HWSDMMC_IMPL} reexport
+
+#else  // default implementation
+
+    use ^/core/hwsdmmc_pre reexport
+
+    #warning "hwsdmmc is not implemented"
+
+    object OHwSdmmc_impl(OHwSdmmc_pre):
+    public  // mandatory
+        func Init() -> bool:  return false;  endfunc
+
+        func SetSpeed(speed : uint32):  endfunc
+        func SetBusWidth(abuswidth : uint8):  endfunc
+
+        func SendSpecialCmd(aspecialcmd : uint32):  endfunc
+        func SendCmd(acmd : uint8, cmdarg : uint32, cmdflags : uint32):  endfunc
+        func CmdFinished() -> bool:  return true;  endfunc
+
+        func StartDataReadCmd(acmd : uint8, cmdarg : uint32, cmdflags : uint32, dataptr : pointer, datalen : uint32):  endfunc
+        func StartDataWriteCmd(acmd : uint8, cmdarg : uint32, cmdflags : uint32, dataptr : pointer, datalen : uint32):  endfunc
+        func StartDataWriteTransmit(dataptr : pointer, datalen : uint32):  endfunc
+
+        func GetCmdResult32() -> uint32:  return 0;  endfunc
+        func CmdResult32Ok() -> bool:  return false;  endfunc
+        func GetCmdResult128(adataptr : pointer):  endfunc
+
+        func TransferFinished() -> bool:  return true;  endfunc
+        func CloseTransfer():  endfunc
+    endobject
+
+#endif
+
+object OHwSdmmc(OHwSdmmc_impl):
+endobject

@@ -8,6 +8,8 @@ use ^/platform
 
     use ^/core/hwspi_pre  reexport
 
+    #warning "hwdma is not implemented"
+
     object THwSpi_noimpl(OHwSpi_pre):
     public  // mandatory
 
@@ -20,14 +22,12 @@ use ^/platform
         // void Run() { } // runs the prepared transaction
         func SetCs(avalue : uint):                                 endfunc
 
-    /*
-        func DmaAssign(istx : bool, admach : ^THwDmaChannel):      endfunc
+        func DmaAssign(istx : bool, admach : OHwDmaChannel):      endfunc
 
-        func DmaStartSend(axfer : ^THwDmaTransfer) -> bool:  return false;  endfunc
-        func DmaStartRecv(axfer : ^THwDmaTransfer) -> bool:  return false;  endfunc
+        func DmaStartSend(axfer : ref SHwDmaTransfer) -> bool:  return false;  endfunc
+        func DmaStartRecv(axfer : ref SHwDmaTransfer) -> bool:  return false;  endfunc
         func DmaSendCompleted() -> bool:                     return true;   endfunc
         func DmaRecvCompleted() -> bool:                     return false;  endfunc
-    */
     endobject
 
 #endif

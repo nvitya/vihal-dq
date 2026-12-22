@@ -1,0 +1,64 @@
+/* -----------------------------------------------------------------------------
+ * This file is a part of the NVCM project: https://github.com/nvitya/nvcm
+ * Copyright (c) 2018 Viktor Nagy, nvitya
+ *
+ * This software is provided 'as-is', without any express or implied warranty.
+ * In no event will the authors be held liable for any damages arising from
+ * the use of this software. Permission is granted to anyone to use this
+ * software for any purpose, including commercial applications, and to alter
+ * it and redistribute it freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software. If you use this software in
+ *    a product, an acknowledgment in the product documentation would be
+ *    appreciated but is not required.
+ *
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.
+ *
+ * 3. This notice may not be removed or altered from any source distribution.
+ * --------------------------------------------------------------------------- */
+// DQ adaptation of VIHAL hwintflash.h
+
+const INTFLASH_STATE_WRITEMEM      : int = 2
+const INTFLASH_STATE_ERASE         : int = 3
+const INTFLASH_STATE_COPY          : int = 8
+
+const INTFLASH_ERROR_NOTINIT       : int = -1
+const INTFLASH_ERROR_BUSY          : int = -4
+const INTFLASH_ERROR_ADDRESS       : int = -100
+
+object OHwIntFlash_pre:
+public  // info
+    initialized      : bool = false
+
+    bytesize         : uint32 = 0  // total size
+    pagesize         : uint32 = 0  // max write unit in bytes
+    smallest_write   : uint32 = 0
+
+    start_address    : uint32 = 0
+    bank_count       : uint32 = 0
+
+public  // status
+    completed        : bool = true
+    errorcode        : int = 0
+
+protected  // internal
+
+    state            : int = 0
+    phase            : int = 0
+
+    address          : uint32 = 0
+    length           : uint32 = 0
+
+    remaining        : uint32
+    srcaddr          : ^uint32
+    dstaddr          : ^uint32
+
+    pagemask         : uint32 = 0
+
+    chunksize        : uint32 = 0
+
+    ebchunk          : uint32
+    ebremaining      : uint32
+endobject

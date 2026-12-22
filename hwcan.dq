@@ -8,6 +8,8 @@ use ^/platform
 
     use ^/core/hwcan_pre  reexport
 
+    #warning "hwcan is not implemented"
+
     object OHwCan_impl(OHwCan_pre):
     public  // mandatory
         func HwInit(adevnum : int) -> bool:  return false;  endfunc

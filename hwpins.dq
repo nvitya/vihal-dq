@@ -8,6 +8,8 @@ use ^/platform
 
     use ^/core/hwpins_pre  reexport
 
+    #warning "hwpins are not implemented"
+
     object OGpioPin(OGpioPin_pre):
 
         func Assign(aportnum : int, apinnum : int, ainvert : bool):
@@ -23,34 +25,16 @@ use ^/platform
             Assign(aportnum, apinnum, ainvert)
         endfunc
 
-        func Setup(flags : uint) -> bool:
-            return false
-        endfunc
-
-        func Set1():
-        endfunc
-
-        func Set0():
-        endfunc
-
-        func SetTo(value : uint):
-        endfunc
-
-        func Value() -> byte:
-            return 0
-        endfunc
-
-        func OutValue() -> byte:
-            return 0
-        endfunc
+        func Setup(flags : uint) -> bool:  return false;  endfunc
+        func Set1():  endfunc
+        func Set0():  endfunc
+        func SetTo(value : uint):  endfunc
+        func Value() -> byte:  return 0;  endfunc
+        func OutValue() -> byte: return 0;  endfunc
     endobject
 
-    func GpioPortEnable(aportnum : int) -> bool:
-        return false
-    endfunc
+    func GpioPortEnable(aportnum : int) -> bool:  return false;  endfunc
 
-    func PinSetup(aportnum : int, apinnum : int, flags : uint) -> bool:
-        return false
-    endfunc
+    func PinSetup(aportnum : int, apinnum : int, flags : uint) -> bool:  return false;  endfunc
 
 #endif
