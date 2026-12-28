@@ -1,3 +1,208 @@
+// NVIC interrupt numbers are signed. Negative numbers select core exceptions.
+// Only external interrupts have enable, pending and active bits in the NVIC.
+
+func __NVIC_CompilerBarrier() [[inline, asm]]:
+    [[clobber(memory)]]
+endfunc
+
+func NVIC_EnableIRQ(irqn : int) [[inline]]:
+    if irqn >= 0:
+        __NVIC_CompilerBarrier()
+        NVIC.ISER[irqn >> 5] = 1 << (irqn & 31)
+        __NVIC_CompilerBarrier()
+    endif
+endfunc
+
+func NVIC_DisableIRQ(irqn : int) [[inline]]:
+    if irqn >= 0:
+        NVIC.ICER[irqn >> 5] = 1 << (irqn & 31)
+        __DSB()
+        __ISB()
+    endif
+endfunc
+
+func NVIC_GetEnableIRQ(irqn : int) -> uint [[inline]]:
+    if irqn < 0:
+        return 0
+    endif
+    return (NVIC.ISER[irqn >> 5] >> (irqn & 31)) & 1
+endfunc
+
+func NVIC_SetPendingIRQ(irqn : int) [[inline]]:
+    if irqn >= 0:
+        NVIC.ISPR[irqn >> 5] = 1 << (irqn & 31)
+    endif
+endfunc
+
+func NVIC_ClearPendingIRQ(irqn : int) [[inline]]:
+    if irqn >= 0:
+        NVIC.ICPR[irqn >> 5] = 1 << (irqn & 31)
+    endif
+endfunc
+
+func NVIC_GetPendingIRQ(irqn : int) -> uint [[inline]]:
+    if irqn < 0:
+        return 0
+    endif
+    return (NVIC.ISPR[irqn >> 5] >> (irqn & 31)) & 1
+endfunc
+
+#if Defined(SCB_AIRCR_PRIGROUP_Msk)
+func NVIC_GetActive(irqn : int) -> uint [[inline]]:
+    if irqn < 0:
+        return 0
+    endif
+    return (NVIC.IABR[irqn >> 5] >> (irqn & 31)) & 1
+endfunc
+#endif
+
+const NVIC_AIRCR_KEY : uint = 0x5FA << SCB_AIRCR_VECTKEY_Pos
+
+// Cortex-M0/M0+ have fixed grouping.
+func NVIC_SetPriorityGrouping(group : uint) [[inline]]:
+  #if Defined(SCB_AIRCR_PRIGROUP_Msk)
+    var value : uint = SCB.AIRCR & ~(SCB_AIRCR_VECTKEY_Msk | SCB_AIRCR_PRIGROUP_Msk)
+    SCB.AIRCR = value | NVIC_AIRCR_KEY | ((group & 7) << SCB_AIRCR_PRIGROUP_Pos)
+  #endif
+endfunc
+
+func NVIC_GetPriorityGrouping() -> uint [[inline]]:
+  #if Defined(SCB_AIRCR_PRIGROUP_Msk)
+    return (SCB.AIRCR & SCB_AIRCR_PRIGROUP_Msk) >> SCB_AIRCR_PRIGROUP_Pos
+  #else
+    return 0
+  #endif
+endfunc
+
+// Priorities are unshifted. For core exceptions use only configurable exceptions.
+func NVIC_SetPriority(irqn : int, priority : uint) [[inline]]:
+    var value : uint = (priority << (8 - __NVIC_PRIO_BITS)) & 0xFF
+  #if not Defined(SCB_AIRCR_PRIGROUP_Msk)
+    // M0/M0+ pack four priorities per word. SHP starts at exception 8.
+    var shift : uint = (irqn & 3) << 3
+    var mask : uint = ~(0xFF << shift)
+    if irqn >= 0:
+        NVIC.IP[irqn >> 2] = (NVIC.IP[irqn >> 2] & mask) | (value << shift)
+    elif irqn >= -8:
+        var idx : int = (irqn + 8) >> 2
+        SCB.SHP[idx] = (SCB.SHP[idx] & mask) | (value << shift)
+    endif
+  #else
+    if irqn >= 0:
+      #if Defined(__CM33_REV)
+        NVIC.IPR[irqn] = uint8(value)
+      #else
+        NVIC.IP[irqn] = uint8(value)
+      #endif
+    elif irqn >= -12:
+      #if Defined(__CM7_REV) or Defined(__CM33_REV)
+        SCB.SHPR[irqn + 12] = uint8(value)
+      #else
+        SCB.SHP[irqn + 12] = uint8(value)
+      #endif
+    endif
+  #endif
+endfunc
+
+func NVIC_GetPriority(irqn : int) -> uint [[inline]]:
+    var value : uint = 0
+  #if not Defined(SCB_AIRCR_PRIGROUP_Msk)
+    if irqn >= 0:
+        value = NVIC.IP[irqn >> 2]
+    elif irqn >= -8:
+        value = SCB.SHP[(irqn + 8) >> 2]
+    else:
+        return 0
+    endif
+    value = (value >> ((irqn & 3) << 3)) & 0xFF
+  #else
+    if irqn >= 0:
+      #if Defined(__CM33_REV)
+        value = NVIC.IPR[irqn]
+      #else
+        value = NVIC.IP[irqn]
+      #endif
+    elif irqn >= -12:
+      #if Defined(__CM7_REV) or Defined(__CM33_REV)
+        value = SCB.SHPR[irqn + 12]
+      #else
+        value = SCB.SHP[irqn + 12]
+      #endif
+    else:
+        return 0
+    endif
+  #endif
+    return value >> (8 - __NVIC_PRIO_BITS)
+endfunc
+
+func __NVIC_SubPriorityBits(group : uint) -> uint [[inline]]:
+    var prebits : uint = 7 - (group & 7)
+    if prebits >= __NVIC_PRIO_BITS:
+        return 0
+    endif
+    return __NVIC_PRIO_BITS - prebits
+endfunc
+
+func NVIC_EncodePriority(group : uint, preempt : uint, sub : uint) -> uint [[inline]]:
+    var bits : uint = __NVIC_SubPriorityBits(group)
+    return ((preempt << bits) | (sub & ((1 << bits) - 1))) & ((1 << __NVIC_PRIO_BITS) - 1)
+endfunc
+
+func NVIC_DecodePriority(priority : uint, group : uint, preempt : ^uint, sub : ^uint) [[inline]]:
+    var bits : uint = __NVIC_SubPriorityBits(group)
+    preempt^ = (priority & ((1 << __NVIC_PRIO_BITS) - 1)) >> bits
+    sub^ = priority & ((1 << bits) - 1)
+endfunc
+
+func __NVIC_VectorEntry(irqn : int) -> ^uint32 [[inline]]:
+  #if Defined(SCB_AIRCR_PRIGROUP_Msk) or FirstInt(__VTOR_PRESENT, 0) <> 0
+    var base : uint = SCB.VTOR
+  #else
+    var base : uint = 0
+  #endif
+    return ^uint32(base + uint(irqn + int(NVIC_USER_IRQ_OFFSET)) * 4)
+endfunc
+
+// The active vector table must be writable (typically relocated to RAM).
+func NVIC_SetVector(irqn : int, vector : uint32) [[inline]]:
+    __NVIC_VectorEntry(irqn)^ = vector
+  #if Defined(SCB_AIRCR_PRIGROUP_Msk)
+    __DSB()
+  #endif
+endfunc
+
+func NVIC_GetVector(irqn : int) -> uint32 [[inline]]:
+    return __NVIC_VectorEntry(irqn)^
+endfunc
+
+func NVIC_SystemReset() [[inline]]:
+    __DSB()
+    var value : uint = NVIC_AIRCR_KEY | SCB_AIRCR_SYSRESETREQ_Msk
+  #if Defined(SCB_AIRCR_PRIGROUP_Msk)
+    value |= SCB.AIRCR & SCB_AIRCR_PRIGROUP_Msk
+  #endif
+    SCB.AIRCR = value
+    __DSB()
+    while true:
+        __NOP()
+    endwhile
+endfunc
+
+
+func SysTick_Config(ticks : uint) -> bool:
+    if ((ticks - 1) & ~SysTick_LOAD_RELOAD_Msk) <> 0:
+        return false   // Reload value impossible
+    endif
+
+    SysTick.LOAD  = ticks - 1                            /* set reload register */
+    NVIC_SetPriority(SysTick_IRQn, (1 << __NVIC_PRIO_BITS) - 1)
+    SysTick.VAL   = 0                                             /* Load the SysTick Counter Value */
+    SysTick.CTRL  = SysTick_CTRL_CLKSOURCE_Msk |
+                    SysTick_CTRL_TICKINT_Msk   |
+                    SysTick_CTRL_ENABLE_Msk                       /* Enable SysTick IRQ and SysTick Timer */
+    return true
+endfunc
+
 
 func Mcu_EnableFpu()  [[inline]]:
   #if FirstInt(__FPU_PRESENT, 0) <> 0
