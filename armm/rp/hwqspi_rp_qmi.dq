@@ -1,0 +1,468 @@
+/* -----------------------------------------------------------------------------
+ * This file is a part of the VIHAL project: https://github.com/nvitya/vihal
+ * Copyright (c) 2021 Viktor Nagy, nvitya
+ *
+ * This software is provided 'as-is', without any express or implied warranty.
+ * In no event will the authors be held liable for any damages arising from
+ * the use of this software. Permission is granted to anyone to use this
+ * software for any purpose, including commercial applications, and to alter
+ * it and redistribute it freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software. If you use this software in
+ *    a product, an acknowledgment in the product documentation would be
+ *    appreciated but is not required.
+ *
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.
+ *
+ * 3. This notice may not be removed or altered from any source distribution.
+ * --------------------------------------------------------------------------- */
+/*
+ *  file:     hwqspi_rp_qmi.cpp
+ *  brief:    RP2350 QSPI driver using the QMI unit
+ *  created:  2024-10-13
+ *  authors:  nvitya
+ *  notes:
+ *    WARNING: this code is not compatible with XIP,
+ *             the code must run from RAM to use the THwQspi on the RP2350
+ *
+ *    The code is rather specialized for the SPI Flash usage, which is usually
+ *    soldered to the board.
+ *    Direct mode uses 32-bit FIFO entries with per-frame control bits.
+*/
+// DQ adaptation of VIHAL hwqspi_rp_qmi.cpp
+
+use ^/platform
+use ^/core/hwqspi_pre reexport
+use ^/hwdma
+
+object OHwQspi_impl(OHwQspi_pre):
+    cs_index     : byte = 0
+    rx_delay     : byte = 0
+    txdmachannel : byte = 7
+    rxdmachannel : byte = 6
+    regs         : ^QMI_Type = nil
+    mlcode       : uint32 = 0
+
+    func Init() -> bool ..
+    func InitInterface() -> bool [[override]] ..
+    func StartReadData(acmd : uint, address : uint, dstptr : pointer, len : uint) -> int ..
+    func StartWriteData(acmd : uint, address : uint, srcptr : pointer, len : uint) -> int ..
+    func Run() ..
+    func SetMemMappedMode():  // Direct flash access only, XIP is disabled.
+    endfunc
+
+private
+    csr_base       : uint32
+    data_fcmd      : uint32
+    addrdata       : uint32
+    addr_len       : uint32
+    remaining_fcmd : uint32
+    cmdbuflen      : uint
+    cmdbufidx      : uint
+    cmdbuf         : [9] uint32  // one command, up to four address and four mode bytes
+    dummy_fcmd     : uint32
+    dummybytes     : uint
+    func SetCs(alevel : byte) ..
+    func StartReadWrite(acmd : uint) -> int ..
+    func FinishReadWrite() ..
+endobject
+
+implementation
+
+use ./rp_utils
+
+const(uint):
+    XIP_CTRL_EN_SECURE_BITS = 1
+    XIP_CTRL_EN_NONSECURE_BITS = 2
+    QMI_TXFIFO_D16 = 1 << 18
+    QMI_TXFIFO_MLPOS = 16
+    QMI_DIRECT_CSR_RXEMPTY_BITS = 1 << 16
+    QMI_DIRECT_CSR_TXEMPTY_BITS = 1 << 11
+    QMI_DIRECT_CSR_TXFULL_BITS = 1 << 10
+    QMI_DIRECT_CSR_BUSY_BITS = 1 << 1
+endconst
+
+func OHwQspi_impl.InitInterface() -> bool [[override]]:
+    use *
+    // QSPI / SPIFI pins
+    // Mux XIP block onto internal QSPI flash pads.
+    IO_QSPI.GPIO_QSPI_SCLK_CTRL = 0
+    IO_QSPI.GPIO_QSPI_SS_CTRL = 0
+    IO_QSPI.GPIO_QSPI_SD0_CTRL = 0
+    IO_QSPI.GPIO_QSPI_SD1_CTRL = 0
+    IO_QSPI.GPIO_QSPI_SD2_CTRL = 0
+    IO_QSPI.GPIO_QSPI_SD3_CTRL = 0
+
+    txdma.Init(txdmachannel, DREQ_XIP_QMITX)
+    rxdma.Init(rxdmachannel, DREQ_XIP_QMIRX)
+
+    return true
+endfunc
+
+func OHwQspi_impl.Init() -> bool:
+    use *
+    var i : int
+    if busy:
+        return false
+    endif
+    initialized = false
+    if speed == 0 or addrlen > 4 or modelen > 4:
+        return false
+    endif
+
+    var baseclock : uint = SystemCoreClock
+    var speeddiv : uint = baseclock div speed
+    if speeddiv * speed < baseclock:
+        speeddiv += 1
+    endif
+
+    if speeddiv == 0 or speeddiv > 256 or cs_index > 1 or rx_delay > 3:
+        return false
+    endif
+    speeddiv &= 0xFF  // a divisor of 256 is encoded as zero
+
+    regs = QMI
+
+    RpResetControl(RESETS_RESET_IO_QSPI_BITS | RESETS_RESET_PADS_QSPI_BITS, true)  // issue reset
+    i = 0
+    while i < 100:
+        __NOP()
+        i += 1
+    endwhile
+    RpResetControl(RESETS_RESET_IO_QSPI_BITS | RESETS_RESET_PADS_QSPI_BITS, false)  // remove reset
+    i = 0
+    while i < 100:
+        __NOP()
+        i += 1
+    endwhile
+
+    if not InitInterface():
+        return false
+    endif
+
+    if not txdma.initialized or not rxdma.initialized:
+        return false
+    endif
+
+    XIP_CTRL.CTRL &= ~(XIP_CTRL_EN_NONSECURE_BITS | XIP_CTRL_EN_SECURE_BITS)  // disable XIP cache
+
+    // set to direct mode
+
+    csr_base = (0
+        | (uint(rx_delay) << 30) // RXDELAY(2)
+        | (speeddiv << 22) // CLKDIV(8)
+        | (0 << 18) // RXLEVEL(3)
+        | (0 << 17) // RXFULL
+        | (0 << 16) // RXEMPTY
+        | (0 << 12) // TXLEVEL(3)
+        | (0 << 11) // TXEMPTY
+        | (0 << 10) // TXFULL
+        | (0 << 7) // AUTO_CS1N
+        | (0 << 6) // AUTO_CS0N
+        | (0 << 3) // ASSERT_CS1N
+        | (0 << 2) // ASSERT_CS0N
+        | (0 << 1) // BUSY
+        | (1 << 0) // EN: 1 = enable direct mode
+    )
+
+    regs.DIRECT_CSR = csr_base
+
+    while regs.DIRECT_CSR & QMI_DIRECT_CSR_BUSY_BITS <> 0:
+    endwhile
+    rxdma.Prepare(false, pointer(%regs.DIRECT_RX), 0)
+    txdma.Prepare(true, pointer(%regs.DIRECT_TX), 0)
+
+    if 4 == multi_line_count:
+        mlcode = 2
+    elif 2 == multi_line_count:
+        mlcode = 1
+    else:
+        mlcode = 0
+    endif
+
+    initialized = true
+
+    return true
+endfunc
+
+func OHwQspi_impl.SetCs(alevel : uint8):
+    use *
+    if alevel <> 0:
+        regs.DIRECT_CSR = csr_base
+    else:
+        regs.DIRECT_CSR = (csr_base | (1 << (2 + cs_index)))
+    endif
+endfunc
+
+func OHwQspi_impl.FinishReadWrite():
+    use *
+    // Keep CS asserted until the last frame has left the shifter.
+    var status : uint = regs.DIRECT_CSR
+    if status & (QMI_DIRECT_CSR_TXEMPTY_BITS | QMI_DIRECT_CSR_BUSY_BITS) <> QMI_DIRECT_CSR_TXEMPTY_BITS:
+        return
+    endif
+    SetCs(1)
+    busy = false
+endfunc
+
+func OHwQspi_impl.StartReadData(acmd : uint, address : uint, dstptr : pointer, len : uint) -> int:
+    use *
+    if not initialized:
+        return HWERR_NOTINIT
+    endif
+    if busy:
+        return HWERR_BUSY
+    endif
+
+    if dstptr == nil  or len == 0:
+        return HWERR_PARAMS
+    endif
+    istx = false
+    dataptr = ^uint8(dstptr)
+    datalen = len
+    addrdata = address
+    remainingbytes = datalen
+
+    return StartReadWrite(acmd)
+endfunc
+
+func OHwQspi_impl.StartWriteData(acmd : uint, address : uint, srcptr : pointer, len : uint) -> int:
+    use *
+    if not initialized:
+        return HWERR_NOTINIT
+    endif
+    if busy:
+        return HWERR_BUSY
+    endif
+
+    if srcptr == nil  and len <> 0:
+        return HWERR_PARAMS
+    endif
+    istx = true
+    dataptr = ^uint8(srcptr)
+    datalen = len
+    addrdata = address
+    remainingbytes = datalen
+
+    return StartReadWrite(acmd)
+endfunc
+
+func OHwQspi_impl.StartReadWrite(acmd : uint) -> int:
+    use *
+    var fcmd : uint32
+    if addrlen > 4  or modelen > 4:
+        return HWERR_PARAMS
+    endif
+    dummybytes = 0
+
+    regs.DIRECT_CSR = csr_base
+
+    // prepare the command buffer
+    cmdbuflen = 0
+    cmdbufidx = 0
+
+    // COMMAND
+    fcmd = (0
+        | (1 << 20) // NOPUSH: 0 = push rx byte into the rx fifo, 1 = do not push rx into rx fifo for this tx
+        | (1 << 19) // OE: 0 = disable output, 1 = enable output
+        | (0 << 18) // DWIDTH: 0 = 8, 1 = 16
+        | (0 << 16) // IWIDTH(2): 0 = single line, 1 = dual, 2 = quad
+    )
+    if acmd & (QSPICM_2B | 0xFF00) <> 0:
+        fcmd |= QMI_TXFIFO_D16
+    endif
+    if acmd & (1 << QSPICM_LN_CMD_POS) <> 0:
+        fcmd |= (mlcode << QMI_TXFIFO_MLPOS)
+    endif
+    cmdbuf[cmdbuflen] = (fcmd | (acmd & QSPICM_CMD_SMASK))
+    cmdbuflen += 1
+
+    // ADDRESS
+    addr_len = (acmd >> QSPICM_ADDR_POS) & QSPICM_ADDR_SMASK
+    if addr_len <> 0:
+        if addr_len > 4:
+            addr_len = addrlen  // default addrlen
+        endif
+
+        fcmd = (0
+            | (1 << 20) // NOPUSH: 0 = push rx byte into the rx fifo, 1 = do not push rx into rx fifo for this tx
+            | (1 << 19) // OE: 0 = disable output, 1 = enable output
+            | (0 << 18) // DWIDTH: 0 = 8, 1 = 16
+            | (0 << 16) // IWIDTH(2): 0 = single line, 1 = dual, 2 = quad
+        )
+        if acmd & (1 << QSPICM_LN_ADDR_POS) <> 0:
+            fcmd |= (mlcode << QMI_TXFIFO_MLPOS)
+        endif
+        if addr_len > 3:
+            cmdbuf[cmdbuflen] = (fcmd | ((addrdata >> 24) & 0xFF))
+            cmdbuflen += 1
+        endif
+        if addr_len > 2:
+            cmdbuf[cmdbuflen] = (fcmd | ((addrdata >> 16) & 0xFF))
+            cmdbuflen += 1
+        endif
+        if addr_len > 1:
+            cmdbuf[cmdbuflen] = (fcmd | ((addrdata >> 8) & 0xFF))
+            cmdbuflen += 1
+        endif
+        if addr_len > 0:
+            cmdbuf[cmdbuflen] = (fcmd | ((addrdata >> 0) & 0xFF))
+            cmdbuflen += 1
+        endif
+    else:
+        addr_len = 0
+        addrdata = 0
+    endif
+
+    // MODE / ALTERNATE BYTES
+    if acmd & QSPICM_MODE <> 0:
+        fcmd = (0
+            | (1 << 20) // NOPUSH: 0 = push rx byte into the rx fifo, 1 = do not push rx into rx fifo for this tx
+            | (1 << 19) // OE: 0 = disable output, 1 = enable output
+            | (0 << 18) // DWIDTH: 0 = 8, 1 = 16
+            | (0 << 16) // IWIDTH(2): 0 = single line, 1 = dual, 2 = quad
+            )
+        if acmd & (1 << QSPICM_LN_ADDR_POS) <> 0:
+            fcmd |= (mlcode << QMI_TXFIFO_MLPOS)
+        endif
+        if modelen > 3:
+            cmdbuf[cmdbuflen] = (fcmd | ((modedata >> 24) & 0xFF))
+            cmdbuflen += 1
+        endif
+        if modelen > 2:
+            cmdbuf[cmdbuflen] = (fcmd | ((modedata >> 16) & 0xFF))
+            cmdbuflen += 1
+        endif
+        if modelen > 1:
+            cmdbuf[cmdbuflen] = (fcmd | ((modedata >> 8) & 0xFF))
+            cmdbuflen += 1
+        endif
+        if modelen > 0:
+            cmdbuf[cmdbuflen] = (fcmd | ((modedata >> 0) & 0xFF))
+            cmdbuflen += 1
+        endif
+    endif
+
+    // DUMMY
+    var rqdummyc : uint = ((acmd >> QSPICM_DUMMYC_POS) & QSPICM_DUMMYC_SMASK)
+    if rqdummyc <> 0:
+        if rqdummyc == QSPICM_DUMMYC_SMASK:
+            rqdummyc = dummycycles
+        else:
+            rqdummyc <<= 1
+        endif
+
+        var dummybits : uint = rqdummyc
+        fcmd = (0
+            | (1 << 20) // NOPUSH: 0 = push rx byte into the rx fifo, 1 = do not push rx into rx fifo for this tx
+            | (0 << 19) // OE: 0 = disable output, 1 = enable output
+            | (0 << 18) // DWIDTH: 0 = 8, 1 = 16
+            | (0 << 16) // IWIDTH(2): 0 = single line, 1 = dual, 2 = quad
+            )
+        // Disable output during dummy cycles.
+        if acmd & (1 << QSPICM_LN_DATA_POS) <> 0:
+            fcmd |= (mlcode << QMI_TXFIFO_MLPOS)
+            if 4 == multi_line_count:
+                dummybits <<= 2
+            elif 2 == multi_line_count:
+                dummybits <<= 1
+            endif
+        endif
+        if (dummybits & 7) <> 0:
+            return HWERR_PARAMS  // direct mode can only clock whole frames
+        endif
+        // Stream dummy frames separately so they cannot overflow cmdbuf.
+        dummybytes = dummybits >> 3
+        dummy_fcmd = fcmd
+    endif
+
+    // DATA
+    if istx:
+        fcmd = (0
+            | (1 << 20) // NOPUSH: 0 = push rx byte into the rx fifo, 1 = do not push rx into rx fifo for this tx
+            | (1 << 19) // OE: 0 = disable output, 1 = enable output
+            | (0 << 18) // DWIDTH: 0 = 8, 1 = 16
+            | (0 << 16) // IWIDTH(2): 0 = single line, 1 = dual, 2 = quad
+        )
+    else:
+        fcmd = (0
+            | (0 << 20) // NOPUSH: 0 = push rx byte into the rx fifo, 1 = do not push rx into rx fifo for this tx
+            | (0 << 19) // OE: 0 = disable output, 1 = enable output
+            | (0 << 18) // DWIDTH: 0 = 8, 1 = 16
+            | (0 << 16) // IWIDTH(2): 0 = single line, 1 = dual, 2 = quad
+        )
+    endif
+    if acmd & (1 << QSPICM_LN_DATA_POS) <> 0:
+        fcmd |= (mlcode << QMI_TXFIFO_MLPOS)
+    endif
+    data_fcmd = fcmd
+    remaining_fcmd = remainingbytes
+
+    dmaused = false  // Direct mode uses per-frame control bits and FIFO polling.
+
+    // Empty RX FIFO before asserting CS.
+    while regs.DIRECT_CSR & QMI_DIRECT_CSR_RXEMPTY_BITS == 0:
+        if regs.DIRECT_RX <> 0:
+        endif
+    endwhile
+
+    SetCs(0)  // assert CS
+    busy = true
+    Run()
+    return HWERR_OK
+endfunc
+
+func OHwQspi_impl.Run():
+    use *
+    if not busy:
+        return
+    endif
+
+    // Command phase
+    while cmdbufidx < cmdbuflen:
+        if regs.DIRECT_CSR & QMI_DIRECT_CSR_TXFULL_BITS <> 0:
+            return
+        endif
+        regs.DIRECT_TX = cmdbuf[cmdbufidx]
+        cmdbufidx += 1
+    endwhile
+    while dummybytes > 0:
+        if regs.DIRECT_CSR & QMI_DIRECT_CSR_TXFULL_BITS <> 0:
+            return
+        endif
+        regs.DIRECT_TX = dummy_fcmd
+        dummybytes -= 1
+    endwhile
+
+    if istx:
+        // TX data phase without DMA
+        while remainingbytes > 0:
+            if regs.DIRECT_CSR & QMI_DIRECT_CSR_TXFULL_BITS <> 0:
+                return
+            endif
+            regs.DIRECT_TX = data_fcmd | dataptr^
+            dataptr += 1
+            remainingbytes -= 1
+        endwhile
+    else:
+        // RX data phase without DMA. Queue clocks and drain the RX FIFO.
+        while remaining_fcmd > 0:
+            if regs.DIRECT_CSR & QMI_DIRECT_CSR_TXFULL_BITS <> 0:
+                break
+            endif
+            regs.DIRECT_TX = data_fcmd
+            remaining_fcmd -= 1
+        endwhile
+        while remainingbytes > 0:
+            if regs.DIRECT_CSR & QMI_DIRECT_CSR_RXEMPTY_BITS <> 0:
+                return
+            endif
+            dataptr^ = regs.DIRECT_RX
+            dataptr += 1
+            remainingbytes -= 1
+        endwhile
+    endif
+    FinishReadWrite()
+endfunc

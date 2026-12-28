@@ -6,6 +6,12 @@ const HWCLK_IMPL    : rostr = "\{HWIMPL_ROOT}/hwclk_rp"
 const HWCLKCNT_IMPL : rostr = "\{HWIMPL_ROOT}/hwclkcnt_rp"
 const HWPINS_IMPL   : rostr = "\{HWIMPL_ROOT}/hwpins_rp"
 const HWUART_IMPL   : rostr = "\{HWIMPL_ROOT}/hwuart_rp"
+const HWDMACHANNEL_IMPL : rostr = "\{HWIMPL_ROOT}/hwdma_rp"
+#ifdef MCUSF_20
+  const HWQSPI_IMPL : rostr = "\{HWIMPL_ROOT}/hwqspi_rp_ssi"
+#else
+  const HWQSPI_IMPL : rostr = "\{HWIMPL_ROOT}/hwqspi_rp_qmi"
+#endif
 
 // finish the vihal configuration with the platform
 #include "../armm_platform.dqi"

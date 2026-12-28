@@ -1,6 +1,6 @@
 use vihal/platform
-use vihal/hwpins
-use vihal/hwdma
+use vihal/hwpins     reexport
+use vihal/hwdma      reexport
 
 object OHwSpi_pre:
 public

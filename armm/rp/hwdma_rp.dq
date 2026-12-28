@@ -1,0 +1,524 @@
+/* -----------------------------------------------------------------------------
+ * This file is a part of the VIHAL project: https://github.com/nvitya/vihal
+ * Copyright (c) 2021 Viktor Nagy, nvitya
+ *
+ * This software is provided 'as-is', without any express or implied warranty.
+ * In no event will the authors be held liable for any damages arising from
+ * the use of this software. Permission is granted to anyone to use this
+ * software for any purpose, including commercial applications, and to alter
+ * it and redistribute it freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software. If you use this software in
+ *    a product, an acknowledgment in the product documentation would be
+ *    appreciated but is not required.
+ *
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.
+ *
+ * 3. This notice may not be removed or altered from any source distribution.
+ * --------------------------------------------------------------------------- */
+/*
+ *  file:     hwdma_rp.cpp
+ *  brief:    RP2040  DMA
+ *  date:     2022-05-06
+ *  authors:  nvitya
+*/
+
+/* CIRCULAR Buffer Implementation
+
+Requires two channels:
+ 1. WORK
+ 2. HELPER (allocated internally automatically using the highest numbered unused DMA channel)
+
+The RP2040 DMA restores the original transfer count when finished.
+For the circular buffer implementation only the read or write address must be resetted.
+The HELPER channel is set up with the following properties:
+  - no address increment
+  - single 32-bit transfer
+  - write the original value to the WORK channel address register
+  - linked back to the WORK channel (triggers the WORK channel on completion)
+
+The WORK channel triggers the HELPER channel on completion (links to the HELPER channel)
+
+*/
+// DQ adaptation of VIHAL hwdma_rp.cpp
+
+use ^/platform
+use ^/core/hwdma_pre reexport
+
+// DMA request numbers from the RP hardware/regs/dreq.h headers.
+#ifdef MCUSF_20
+const(int):
+    DREQ_PIO0_TX0        = 0
+    DREQ_PIO0_TX1        = 1
+    DREQ_PIO0_TX2        = 2
+    DREQ_PIO0_TX3        = 3
+    DREQ_PIO0_RX0        = 4
+    DREQ_PIO0_RX1        = 5
+    DREQ_PIO0_RX2        = 6
+    DREQ_PIO0_RX3        = 7
+    DREQ_PIO1_TX0        = 8
+    DREQ_PIO1_TX1        = 9
+    DREQ_PIO1_TX2        = 10
+    DREQ_PIO1_TX3        = 11
+    DREQ_PIO1_RX0        = 12
+    DREQ_PIO1_RX1        = 13
+    DREQ_PIO1_RX2        = 14
+    DREQ_PIO1_RX3        = 15
+    DREQ_SPI0_TX         = 16
+    DREQ_SPI0_RX         = 17
+    DREQ_SPI1_TX         = 18
+    DREQ_SPI1_RX         = 19
+    DREQ_UART0_TX        = 20
+    DREQ_UART0_RX        = 21
+    DREQ_UART1_TX        = 22
+    DREQ_UART1_RX        = 23
+    DREQ_PWM_WRAP0       = 24
+    DREQ_PWM_WRAP1       = 25
+    DREQ_PWM_WRAP2       = 26
+    DREQ_PWM_WRAP3       = 27
+    DREQ_PWM_WRAP4       = 28
+    DREQ_PWM_WRAP5       = 29
+    DREQ_PWM_WRAP6       = 30
+    DREQ_PWM_WRAP7       = 31
+    DREQ_I2C0_TX         = 32
+    DREQ_I2C0_RX         = 33
+    DREQ_I2C1_TX         = 34
+    DREQ_I2C1_RX         = 35
+    DREQ_ADC             = 36
+    DREQ_XIP_STREAM      = 37
+    DREQ_XIP_SSITX       = 38
+    DREQ_XIP_SSIRX       = 39
+endconst
+#else
+const(int):
+    DREQ_PIO0_TX0        = 0
+    DREQ_PIO0_TX1        = 1
+    DREQ_PIO0_TX2        = 2
+    DREQ_PIO0_TX3        = 3
+    DREQ_PIO0_RX0        = 4
+    DREQ_PIO0_RX1        = 5
+    DREQ_PIO0_RX2        = 6
+    DREQ_PIO0_RX3        = 7
+    DREQ_PIO1_TX0        = 8
+    DREQ_PIO1_TX1        = 9
+    DREQ_PIO1_TX2        = 10
+    DREQ_PIO1_TX3        = 11
+    DREQ_PIO1_RX0        = 12
+    DREQ_PIO1_RX1        = 13
+    DREQ_PIO1_RX2        = 14
+    DREQ_PIO1_RX3        = 15
+    DREQ_PIO2_TX0        = 16
+    DREQ_PIO2_TX1        = 17
+    DREQ_PIO2_TX2        = 18
+    DREQ_PIO2_TX3        = 19
+    DREQ_PIO2_RX0        = 20
+    DREQ_PIO2_RX1        = 21
+    DREQ_PIO2_RX2        = 22
+    DREQ_PIO2_RX3        = 23
+    DREQ_SPI0_TX         = 24
+    DREQ_SPI0_RX         = 25
+    DREQ_SPI1_TX         = 26
+    DREQ_SPI1_RX         = 27
+    DREQ_UART0_TX        = 28
+    DREQ_UART0_RX        = 29
+    DREQ_UART1_TX        = 30
+    DREQ_UART1_RX        = 31
+    DREQ_PWM_WRAP0       = 32
+    DREQ_PWM_WRAP1       = 33
+    DREQ_PWM_WRAP2       = 34
+    DREQ_PWM_WRAP3       = 35
+    DREQ_PWM_WRAP4       = 36
+    DREQ_PWM_WRAP5       = 37
+    DREQ_PWM_WRAP6       = 38
+    DREQ_PWM_WRAP7       = 39
+    DREQ_PWM_WRAP8       = 40
+    DREQ_PWM_WRAP9       = 41
+    DREQ_PWM_WRAP10      = 42
+    DREQ_PWM_WRAP11      = 43
+    DREQ_I2C0_TX         = 44
+    DREQ_I2C0_RX         = 45
+    DREQ_I2C1_TX         = 46
+    DREQ_I2C1_RX         = 47
+    DREQ_ADC             = 48
+    DREQ_XIP_STREAM      = 49
+    DREQ_XIP_QMITX       = 50
+    DREQ_XIP_QMIRX       = 51
+    DREQ_HSTX            = 52
+    DREQ_CORESIGHT       = 53
+    DREQ_SHA256          = 54
+endconst
+#endif
+const(int):
+    DREQ_DMA_TIMER0 = 59
+    DREQ_DMA_TIMER1 = 60
+    DREQ_DMA_TIMER2 = 61
+    DREQ_DMA_TIMER3 = 62
+    DREQ_FORCE = 63
+endconst
+
+// First five words of each 0x40-byte channel register block.
+struct SDmaChannelRegs:
+    READ_ADDR   : [[regrw]] uint32
+    WRITE_ADDR  : [[regrw]] uint32
+    TRANS_COUNT : [[regrw]] uint32
+    CTRL_TRIG   : [[regrw]] uint32
+    AL1_CTRL    : [[regrw]] uint32
+endstruct
+
+struct SDmaIrqRegs:
+    INTE : [[regrw]] uint32
+    INTF : [[regrw]] uint32
+    INTS : [[regrw]] uint32
+endstruct
+
+const DMA_CTRL_EN       : uint = 1
+const DMA_CTRL_INC_READ : uint = 1 << 4
+
+#ifdef MCUSF_20
+const MAX_DMA_CHANNELS : int = 12
+const(uint):
+    DMA_CTRL_INC_WRITE     = 1 << 5
+    DMA_CTRL_CHAIN_TO_POS  = 11
+    DMA_CTRL_TREQ_SEL_POS  = 15
+    DMA_CTRL_BSWAP         = 1 << 22
+    DMA_CTRL_BUSY          = 1 << 24
+endconst
+#else
+const MAX_DMA_CHANNELS : int = 16
+const(uint):
+    DMA_CTRL_INC_WRITE     = 1 << 6
+    DMA_CTRL_CHAIN_TO_POS  = 13
+    DMA_CTRL_TREQ_SEL_POS  = 17
+    DMA_CTRL_BSWAP         = 1 << 24
+    DMA_CTRL_BUSY          = 1 << 26
+endconst
+#endif
+
+object OHwDmaChannel_impl(OHwDmaChannel_pre):
+    chbit    : uint = 0
+    perid    : int = -1
+    regs     : ^SDmaChannelRegs = nil
+    gregs    : ^DMA_Type = nil
+    irq_line : byte = 0
+    irq_regs : ^SDmaIrqRegs = nil
+
+    // Prefer channels 0-7 to leave high channels available for circular buffers.
+    func Init(achnum : int, aperid : int = DREQ_FORCE) -> bool ..
+    func Prepare(aistx : bool, aperiphaddr : pointer, aflags : uint) ..
+    func Enable() ..
+    func Disable() ..
+    func IrqFlag() -> bool:  return (irq_regs.INTS & chbit) <> 0;  endfunc
+    func ClearIrqFlag():  irq_regs.INTS = chbit;  endfunc
+    func Enabled() -> bool:  return (regs.CTRL_TRIG & @.DMA_CTRL_EN) <> 0;  endfunc
+    func Active() -> bool:  return (regs.CTRL_TRIG & @.DMA_CTRL_BUSY) <> 0;  endfunc
+    func Remaining() -> uint:  return regs.TRANS_COUNT;  endfunc
+    func PrepareTransfer(axfer : ref SHwDmaTransfer) ..
+    func StartPreparedTransfer():  Enable();  endfunc
+
+public
+    helper_chnum     : int = -1
+    helper_regs      : ^SDmaChannelRegs = nil
+    original_address : uint32
+    func ConfigureCircular(axfer : ref SHwDmaTransfer) -> bool ..
+    func AllocateHelper() -> bool ..
+endobject
+
+
+implementation
+
+
+use ./rp_utils
+
+var rp_dma_reset_done    : bool = false
+var rp_dma_used_channels : uint32 = 0
+
+func OHwDmaChannel_impl.Init(achnum : int, aperid : int) -> bool:  // perid = peripheral request id
+    use *
+    initialized = false
+
+    gregs = DMA
+
+    // channel init
+
+    if achnum < 0 or achnum >= MAX_DMA_CHANNELS:
+        chnum = -1
+        return false
+    endif
+
+    chnum = achnum
+    perid = aperid & 0x3F
+
+    if not rp_dma_reset_done:
+        RpResetControl(RESETS_RESET_DMA_BITS, true)  // issue
+        rp_dma_reset_done = true
+    endif
+
+    RpResetControl(RESETS_RESET_DMA_BITS, false)  // remove reset
+
+    regs = ^SDmaChannelRegs(DMA_BASE + 0x40 * chnum)
+    irq_regs = ^SDmaIrqRegs(%gregs.INTE0)
+
+    chbit = (1 << chnum)
+
+    rp_dma_used_channels |= chbit
+
+    // no register preparation is required
+
+    initialized = true
+
+    return true
+endfunc
+
+func OHwDmaChannel_impl.Prepare(aistx : bool, aperiphaddr : pointer, aflags : uint):
+    use *
+    istx = aistx
+    periphaddr = aperiphaddr
+endfunc
+
+func OHwDmaChannel_impl.Enable():
+    use *
+    regs.CTRL_TRIG |= DMA_CTRL_EN  // also triggers the transfer, the BUSY bit should go high
+endfunc
+
+func OHwDmaChannel_impl.Disable():
+    use *
+    var crreg : uint32 = regs.CTRL_TRIG
+    crreg &= ~DMA_CTRL_EN  // this pauses only the channel
+    regs.AL1_CTRL = crreg
+    if crreg & DMA_CTRL_BUSY <> 0:
+        gregs.CHAN_ABORT = chbit
+        while gregs.CHAN_ABORT & chbit <> 0:
+            // wait until the abort completes
+        endwhile
+    endif
+
+    if helper_regs <> nil:
+        helper_regs.AL1_CTRL &= ~DMA_CTRL_EN  // this pauses only the channel
+        gregs.CHAN_ABORT = (1 << helper_chnum)
+        while gregs.CHAN_ABORT & (1 << helper_chnum) <> 0:
+        endwhile
+    endif
+endfunc
+
+func OHwDmaChannel_impl.PrepareTransfer(axfer : ref SHwDmaTransfer):
+    use *
+    Disable()
+
+    #ifdef MCUSF_20
+    var crreg : uint32 = (0
+        | (0 << 24) // BUSY: (read only)
+        | (0 << 23) // SNIFF_EN:
+        | (0 << 22) // BSWAP: 1 = byte swap
+        | (perid << 15) // TREQ_SEL(6): Transfer Request Signal
+        | (0 << 11) // CHAIN_TO(4): will be set later, disable the chaining by setting self-number here
+        | (0 << 10) // RING_SEL: 1 = ring applies to write address, 0 = ring applies to read address
+        | (0 << 6) // RING_SIZE(4): 0 = no address wrapping
+        | (0 << 5) // INCR_WRITE: 0 = do not increment
+        | (0 << 4) // INCR_READ: 0 = do not increment
+        | (0 << 2) // DATA_SIZE(2): 0 = 1 byte, 1 = 2 byte, 2 = 4 byte
+        | (0 << 1) // HIGH_PRIORITY
+        | (0 << 0) // EN
+    )
+    #elifdef MCUSF_23
+    var crreg : uint32 = (0
+        | (0 << 31) // AHB_ERROR
+        | (0 << 30) // READ_ERROR
+        | (0 << 29) // WRITE_ERROR
+        | (0 << 26) // BUSY: (read only)
+        | (0 << 25) // SNIFF_EN:
+        | (0 << 24) // BSWAP: 1 = byte swap
+        | (0 << 23) // IRQ_QUIET
+        | (perid << 17) // TREQ_SEL(6): Transfer Request Signal
+        | (0 << 13) // CHAIN_TO(4): will be set later, disable the chaining by setting self-number here
+        | (0 << 12) // RING_SEL: 1 = ring applies to write address, 0 = ring applies to read address
+        | (0 << 8) // RING_SIZE(4): 0 = no address wrapping
+        | (0 << 7) // INCR_WRITE_REV: 1 = decrement rather increment
+        | (0 << 6) // INCR_WRITE: 0 = do not increment
+        | (0 << 5) // INCR_READ_REV: 1 = decrement rather increment
+        | (0 << 4) // INCR_READ: 0 = do not increment
+        | (0 << 2) // DATA_SIZE(2): 0 = 1 byte, 1 = 2 byte, 2 = 4 byte
+        | (0 << 1) // HIGH_PRIORITY
+        | (0 << 0) // EN
+    )
+    #else
+        #error "DMA is not implemented for this RP family"
+    #endif
+
+    if axfer.bytewidth == 4:
+        crreg |= (2 << 2)
+    elif axfer.bytewidth == 2:
+        crreg |= (1 << 2)
+    endif
+
+    if priority <> 0:
+        crreg |= (1 << 1)  // HIGH_PRIORITY
+    endif
+    if axfer.flags & DMATR_MEM_TO_MEM <> 0:
+        crreg |= (DREQ_FORCE << DMA_CTRL_TREQ_SEL_POS)  // unpaced transfer
+        if axfer.flags & DMATR_NO_SRC_INC == 0:
+            crreg |= DMA_CTRL_INC_READ
+        endif
+
+        if (axfer.flags & DMATR_NO_DST_INC) == 0:
+            crreg |= DMA_CTRL_INC_WRITE
+        endif
+
+        regs.READ_ADDR  = (uint32(axfer.srcaddr))
+        regs.WRITE_ADDR = (uint32(axfer.dstaddr))
+    else:
+        // PER <-> MEM transfer
+
+        if istx:
+            if axfer.flags & DMATR_NO_SRC_INC == 0:
+                crreg |= DMA_CTRL_INC_READ
+            endif
+
+            regs.READ_ADDR  = (uint32(axfer.srcaddr))
+            regs.WRITE_ADDR = uint32(periphaddr)
+        else:
+            if axfer.flags & DMATR_NO_DST_INC == 0:
+                crreg |= DMA_CTRL_INC_WRITE
+            endif
+
+            regs.READ_ADDR  = uint32(periphaddr)
+            regs.WRITE_ADDR = (uint32(axfer.dstaddr))
+        endif
+    endif
+
+    regs.TRANS_COUNT = axfer.count
+
+    if axfer.flags & DMATR_BYTESWAP <> 0:
+        // the QSPI unit uses this
+        crreg |= DMA_CTRL_BSWAP
+    endif
+
+    // Circular buffer support using helper channel
+    if axfer.flags & DMATR_CIRCULAR <> 0:
+        if ConfigureCircular(axfer):
+            // CHAIN_TO(4): trigger the helper channel on completion
+            crreg |= (helper_chnum << DMA_CTRL_CHAIN_TO_POS)
+        else:
+            // CHAIN_TO(4): Disable the chaining by setting self-number here
+            crreg |= (uint(chnum) << DMA_CTRL_CHAIN_TO_POS)
+        endif
+    else:
+        // CHAIN_TO(4): Disable the chaining by setting self-number here
+        crreg |= (uint(chnum) << DMA_CTRL_CHAIN_TO_POS)
+    endif
+
+    gregs.INTS0 = chbit  // clear current interrupt bit (both lines)
+    gregs.INTS1 = chbit
+
+    if irq_line <> 0:
+        irq_regs = ^SDmaIrqRegs(%gregs.INTE1)
+    else:
+        irq_regs = ^SDmaIrqRegs(%gregs.INTE0)
+    endif
+
+    if axfer.flags & DMATR_IRQ <> 0:
+        irq_regs.INTE |= chbit
+    else:
+        irq_regs.INTE &= ~chbit
+    endif
+
+    regs.AL1_CTRL = crreg  // the EN bit is not set so the transfer does not start yet
+endfunc
+
+func OHwDmaChannel_impl.ConfigureCircular(axfer : ref SHwDmaTransfer) -> bool:
+    use *
+    // allocate (or re-use the already allocated) helper DMA channel
+    if not AllocateHelper():
+        return false
+    endif
+
+    if istx:
+        original_address = (uint32(axfer.srcaddr))
+
+        helper_regs.READ_ADDR  = uint32(%original_address)
+        helper_regs.WRITE_ADDR = uint32(%regs.READ_ADDR)
+    else:
+        original_address = (uint32(axfer.dstaddr))
+
+        helper_regs.READ_ADDR  = uint32(%original_address)
+        helper_regs.WRITE_ADDR = uint32(%regs.WRITE_ADDR)
+    endif
+
+    helper_regs.TRANS_COUNT = 1  // automatically reloaded
+    #ifdef MCUSF_20
+    helper_regs.AL1_CTRL = (0
+        | (0 << 24) // BUSY: (read only)
+        | (0 << 23) // SNIFF_EN:
+        | (0 << 22) // BSWAP: 1 = byte swap
+        | (DREQ_FORCE << 15) // TREQ_SEL(6): Transfer Request Signal
+        | (uint(chnum) << 11) // CHAIN_TO(4): will be set later, disable the chaining by setting self-number here
+        | (0 << 10) // RING_SEL: 1 = ring applies to write address, 0 = ring applies to read address
+        | (0 << 6) // RING_SIZE(4): 0 = no address wrapping
+        | (0 << 5) // INCR_WRITE: do not increment !
+        | (0 << 4) // INCR_READ: do not increment !
+        | (2 << 2) // DATA_SIZE(2): 0 = 1 byte, 1 = 2 byte, 2 = 4 byte
+        | (1 << 1) // HIGH_PRIORITY
+        | (1 << 0) // EN
+    )
+    #elifdef MCUSF_23
+    helper_regs.AL1_CTRL = (0
+        | (0 << 31) // AHB_ERROR
+        | (0 << 30) // READ_ERROR
+        | (0 << 29) // WRITE_ERROR
+        | (0 << 26) // BUSY: (read only)
+        | (0 << 25) // SNIFF_EN:
+        | (0 << 24) // BSWAP: 1 = byte swap
+        | (0 << 23) // IRQ_QUIET
+        | (DREQ_FORCE << 17) // TREQ_SEL(6): Transfer Request Signal
+        | (uint(chnum) << 13) // CHAIN_TO(4): will be set later, disable the chaining by setting self-number here
+        | (0 << 12) // RING_SEL: 1 = ring applies to write address, 0 = ring applies to read address
+        | (0 << 8) // RING_SIZE(4): 0 = no address wrapping
+        | (0 << 7) // INCR_WRITE_REV:
+        | (0 << 6) // INCR_WRITE: do not increment !
+        | (0 << 5) // INCR_READ_REV:
+        | (0 << 4) // INCR_READ: do not increment !
+        | (2 << 2) // DATA_SIZE(2): 0 = 1 byte, 1 = 2 byte, 2 = 4 byte
+        | (1 << 1) // HIGH_PRIORITY
+        | (1 << 0) // EN
+    )
+    #else
+        #error "DMA is not implemented for this RP family"
+    #endif
+
+    return true
+endfunc
+
+func OHwDmaChannel_impl.AllocateHelper() -> bool:
+    use *
+    var hch : int = helper_chnum
+    if hch < 0 or hch >= MAX_DMA_CHANNELS:
+        // search
+        hch = MAX_DMA_CHANNELS - 1
+        while (hch >= 0) and ((rp_dma_used_channels & (1 << hch)) <> 0):
+            hch -= 1
+        endwhile
+    endif
+
+    helper_chnum = hch
+
+    if hch >= 0:
+        rp_dma_used_channels |= (1 << hch)
+        helper_regs = ^SDmaChannelRegs(DMA_BASE + 0x40 * hch)
+
+        var crreg : uint32 = helper_regs.CTRL_TRIG
+        crreg &= ~DMA_CTRL_EN  // this pauses only the channel
+        helper_regs.AL1_CTRL = crreg
+        if crreg & DMA_CTRL_BUSY <> 0:
+            gregs.CHAN_ABORT = (1 << helper_chnum)
+            while gregs.CHAN_ABORT & (1 << helper_chnum) <> 0:
+                // wait until the abort completes
+            endwhile
+        endif
+
+        return true
+    else:
+        helper_regs = nil
+        return false
+    endif
+endfunc

@@ -1,0 +1,545 @@
+/* -----------------------------------------------------------------------------
+ * This file is a part of the VIHAL project: https://github.com/nvitya/vihal
+ * Copyright (c) 2021 Viktor Nagy, nvitya
+ *
+ * This software is provided 'as-is', without any express or implied warranty.
+ * In no event will the authors be held liable for any damages arising from
+ * the use of this software. Permission is granted to anyone to use this
+ * software for any purpose, including commercial applications, and to alter
+ * it and redistribute it freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software. If you use this software in
+ *    a product, an acknowledgment in the product documentation would be
+ *    appreciated but is not required.
+ *
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.
+ *
+ * 3. This notice may not be removed or altered from any source distribution.
+ * --------------------------------------------------------------------------- */
+/*
+ *  file:     hwqspi_rp_ssi.cpp
+ *  brief:    RP2040 QSPI driver using the SSI unit
+ *  created:  2022-05-07
+ *  authors:  nvitya
+ *  notes:
+ *    WARNING: this code is not compatible with XIP,
+ *             the code must run from RAM to use the THwQspi on the RP2040
+ *
+ *    The code is rather specialized for the SPI Flash usage, which is usually
+ *    soldered to the board.
+ *    Multi-line reads use 32-bit frames.
+*/
+
+/* nvitya Personal comments:
+
+The RP2040 QSPI (=SSI) unit is poorly and badly documented.
+There are big differences in behaviour between single and multi-line modes and 8-bit and 32-bit data transfer.
+
+The wait cycles seems not properly working in SSS 8-bit mode.
+
+The SSI unit sends the command part in 32 bits when SSS mode selected in 32 bit mode.
+So using SSS mode with 32-bit mode not recommended.
+ (Theoretically the cmd and address could be put into the first word, but where to put the wait states?)
+
+*/
+// DQ adaptation of VIHAL hwqspi_rp_ssi.cpp
+
+use ^/platform
+use ^/core/hwqspi_pre reexport
+use ^/hwdma
+
+object OHwQspi_impl(OHwQspi_pre):
+    txdmachannel : byte = 7  // same channel can be used for single direction transfers
+    rxdmachannel : byte = 7
+    regs         : ^SSI_Type = nil
+    mlcode       : uint32 = 0
+
+    func Init() -> bool ..
+    func InitInterface() -> bool [[override]] ..
+    func StartReadData(acmd : uint, address : uint, dstptr : pointer, len : uint) -> int ..
+    func StartWriteData(acmd : uint, address : uint, srcptr : pointer, len : uint) -> int ..
+    func Run() ..
+    func SetMemMappedMode():  // Direct flash access only, XIP is disabled.
+    endfunc
+
+private
+    byte_width          : byte = 1
+    addrdata            : uint32
+    addr_mode_len       : uint32
+    remaining_transfers : uint32
+endobject
+
+implementation
+
+use ./rp_utils
+
+const(uint):
+    XIP_CTRL_EN_BITS = 1
+    SSI_DMACR_RDMAE_BITS = 1
+    SSI_DMACR_TDMAE_BITS = 2
+    SSI_SR_BUSY_BITS = 1
+    SSI_SR_TFE_BITS = 4
+    SSI_SR_RFNE_BITS = 8
+endconst
+
+func OHwQspi_impl.InitInterface() -> bool [[override]]:
+    use *
+    // QSPI / SPIFI pins
+    // Mux XIP block onto internal QSPI flash pads.
+    IO_QSPI.GPIO_QSPI_SCLK_CTRL = 0
+    IO_QSPI.GPIO_QSPI_SS_CTRL = 0
+    IO_QSPI.GPIO_QSPI_SD0_CTRL = 0
+    IO_QSPI.GPIO_QSPI_SD1_CTRL = 0
+    IO_QSPI.GPIO_QSPI_SD2_CTRL = 0
+    IO_QSPI.GPIO_QSPI_SD3_CTRL = 0
+
+    txdma.Init(txdmachannel, DREQ_XIP_SSITX)
+    rxdma.Init(rxdmachannel, DREQ_XIP_SSIRX)
+
+    return true
+endfunc
+
+func OHwQspi_impl.Init() -> bool:
+    use *
+    var i : int
+    if busy:
+        return false
+    endif
+    initialized = false
+    if speed == 0 or addrlen > 4 or modelen > 4:
+        return false
+    endif
+
+    var baseclock : uint = SystemCoreClock
+    var speeddiv  : uint = baseclock div speed
+    if speeddiv * speed < baseclock:
+        speeddiv += 1
+    endif
+
+    // SSI requires a nonzero even divisor.
+    speeddiv = (speeddiv + 1) & ~1
+    if speeddiv < 2 or speeddiv > 65534:
+        return false
+    endif
+    regs = SSI
+
+    RpResetControl(RESETS_RESET_IO_QSPI_BITS | RESETS_RESET_PADS_QSPI_BITS, true)  // issue reset
+    i = 0
+    while i < 100:
+        __NOP()
+        i += 1
+    endwhile
+    RpResetControl(RESETS_RESET_IO_QSPI_BITS | RESETS_RESET_PADS_QSPI_BITS, false)  // remove reset
+    i = 0
+    while i < 100:
+        __NOP()
+        i += 1
+    endwhile
+
+    if not InitInterface():
+        return false
+    endif
+
+    if not txdma.initialized or not rxdma.initialized:
+        return false
+    endif
+
+    XIP_CTRL.CTRL &= ~XIP_CTRL_EN_BITS  // disable XIP cache
+
+    regs.SSIENR = 0  // disable to allow configuration
+    regs.SER = 0
+
+    // Clear sticky errors (clear-on-read)
+    if regs.SR <> 0:
+    endif
+    if regs.ICR <> 0:
+    endif
+
+    regs.BAUDR = speeddiv
+
+    regs.RX_SAMPLE_DLY = 0
+
+    rxdma.Prepare(false, pointer(%regs.DR0), 0)
+    txdma.Prepare(true,  pointer(%regs.DR0), 0)
+
+    // Do not enable until the transfer is configured.
+
+    if 4 == multi_line_count:
+        mlcode = 2
+    elif 2 == multi_line_count:
+        mlcode = 1
+    else:
+        mlcode = 0
+    endif
+
+    initialized = true
+
+    return true
+endfunc
+
+func OHwQspi_impl.StartReadData(acmd : uint, address : uint, dstptr : pointer, len : uint) -> int:
+    use *
+    if not initialized:
+        return HWERR_NOTINIT
+    endif
+    if busy:
+        return HWERR_BUSY
+    endif
+
+    if dstptr == nil  or len == 0  or len > 262144:
+        return HWERR_PARAMS
+    endif
+    istx = false
+    byte_width = 1
+    dataptr = ^uint8(dstptr)
+    datalen = len
+    remainingbytes = datalen
+
+    regs.SSIENR = 0  // disable for re-configuration, also flushes the fifo-s
+
+    var cr0 : uint32 = (0
+        | (0 << 24) // SSTE: slave select toggle
+        | (0 << 21) // SPI_FRF(2): 0 = single, 1 = dual, 2 = quad
+        | (7 << 16) // DFS_32(5): 31 = 32-bit frames, 7 = 8-bit frames (will be set later)
+        | (0 << 12) // CFS(4): control frame size - ??? not documented
+        | (0 << 11) // SRL: shift register loop
+        | (0 << 10) // SLV_OE: slave output enable (???, not well documented)
+        | (3 << 8) // TMOD(2): 3 = eeprom mode: RX starts after control data
+        | (0 << 7) // SCPOL serial clock polarity
+        | (0 << 6) // SCPH: serial clock phase
+        | (0 << 4) //   FRF(2): ??? not documented, the SDK and the BOOTROM uses only the SPI_FRF field
+        | (0 << 0) //   DFS(4): ??? not documented, the SDK and the BOOTROM uses only the DFS_32 field
+    )
+
+    var spi_cr0 : uint32 = (0
+        //    | ((acmd & 0xFF) << 24)  // XIP_CMD(8): instruction code in XIP mode when INST_L = 8-bit
+        | (0 << 24) // XIP_CMD(8): instruction code in XIP mode when INST_L = 8-bit
+        | (0 << 18) // SPI_RXDS_EN: read data strobe enable
+        | (0 << 17) // INST_DDR_EN
+        | (0 << 16) // SPI_DDR_EN
+        | (0 << 11) // WAIT_CYCLES(5)
+        | (2 << 8) // INST_L(2): 0 = no instruction, 2 = 8-bit instruction, 3 = 16-bit
+        | (0 << 2) // ADDR_L(4): in 4 bit increments
+        | (0 << 0) // TRANS_TYPE(2): 0 = all single, 1 = cmd single and addr multi-line, 2 = cmd and address multi-line
+    )
+
+    // check data transfer width
+    if acmd & (1 << QSPICM_LN_DATA_POS) <> 0:
+        // use 32 bit mode !
+        byte_width = 4
+        cr0 |= (0
+            | (mlcode << 21) // SPI_FRF(2): multi line data
+            | (31 << 16) // DFS_32(5): 31 = 32 bit mode
+            )
+
+        // control (cmd + address) transfer width
+        if acmd & (1 << QSPICM_LN_CMD_POS) <> 0:  // multiline command ?
+            spi_cr0 |= (2 << 0)  // TRANS_TYPE(2): 2 = multi line command and address (and data)
+        elif acmd & (1 << QSPICM_LN_ADDR_POS) <> 0:  // multiline address ?
+            spi_cr0 |= (1 << 0)  // TRANS_TYPE(2): 1 = single line command, multi-line address
+        else:
+            // leave it all single line
+        endif
+    else:
+        // single line, 8 bit mode, normal spi
+        // dummy bytes must be pushed too
+    endif
+
+    // dummy cycles
+    var rqdummyc : uint = ((acmd >> QSPICM_DUMMYC_POS) & QSPICM_DUMMYC_SMASK)
+    if rqdummyc <> 0:
+        if rqdummyc == QSPICM_DUMMYC_SMASK:
+            rqdummyc = dummycycles
+        else:
+            rqdummyc <<= 1
+        endif
+        if rqdummyc > 31:
+            return HWERR_PARAMS  // WAIT_CYCLES is five bits
+        endif
+        spi_cr0 |= (rqdummyc << 11)
+    endif
+
+    // address
+    addr_mode_len = ((acmd >> QSPICM_ADDR_POS) & QSPICM_ADDR_SMASK)
+    if addr_mode_len <> 0:
+        if addr_mode_len > 4:
+            addr_mode_len = addrlen  // default addrlen
+        endif
+
+        addrdata = address
+    else:
+        addr_mode_len = 0
+        addrdata = 0
+    endif
+
+    // mode / alternate bytes
+    if acmd & QSPICM_MODE <> 0:
+        // only 8-bit supported here
+        addr_mode_len += 1
+        addrdata = ((addrdata << 8) | (modedata & 0xFF))
+    endif
+
+    if addr_mode_len > 4:
+        return HWERR_PARAMS
+    endif
+    spi_cr0 |= ((addr_mode_len << 1) << 2)  // requested address length
+
+    // push addr and command into the fifo
+
+    if byte_width > 1:
+        remaining_transfers = ((remainingbytes + 3) >> 2)
+    else:
+        remaining_transfers = remainingbytes
+    endif
+
+    if remaining_transfers > 65536:
+        return HWERR_PARAMS  // CTRLR1.NDF is 16 bits
+    endif
+    // A rounded-up DMA transfer would overwrite the end of the destination.
+    dmaused = byte_width == 1  or (uint(dstptr) | len) & 3 == 0
+
+    regs.CTRLR0 = cr0
+    regs.SPI_CTRLR0 = spi_cr0
+    regs.CTRLR1 = remaining_transfers-1  // one less !
+
+    if dmaused:
+        regs.DMACR = SSI_DMACR_RDMAE_BITS  // enable only the RX DMA
+    else:
+        regs.DMACR = 0
+    endif
+
+    regs.SSIENR = 1  // enable
+    if dmaused:
+        xfer.bytewidth = byte_width
+        xfer.count = remaining_transfers
+        xfer.dstaddr = dstptr
+        xfer.flags = DMATR_BYTESWAP
+        rxdma.StartTransfer(xfer)
+
+        remaining_transfers = 0
+    endif
+
+    // start the transfer writing the control registers
+    regs.DR0 = (acmd & 0xFF)
+    if addr_mode_len > 0:
+        if byte_width > 1:
+            regs.DR0 = addrdata  // writing this starts the transfer
+        else:
+            // put the data byte-wise into the fifo
+            // beware of the reversed byte order!
+            var am_remaining : uint = addr_mode_len
+            var am_d : uint = addrdata
+            while am_remaining <> 0:
+                regs.DR0 = am_d >> (8 * (am_remaining - 1))
+                am_remaining -= 1
+            endwhile
+        endif
+    endif
+
+    if (rqdummyc <> 0) and (1 == byte_width):
+        // in 8-bit single line mode specifying only the wait cycles in the SPI_CR0 does not seem to be enough
+        // correct results were observed, if the wait cycles are pushed into the TX fifo too:
+        while rqdummyc > 0:
+            regs.DR0 = dummydata
+            if rqdummyc <= 8:
+                break
+            endif
+            rqdummyc -= 8
+        endwhile
+    endif
+
+    regs.SER = 1  // start after queuing the complete command
+
+    busy = true
+
+    return HWERR_OK
+endfunc
+
+func OHwQspi_impl.StartWriteData(acmd : uint, address : uint, srcptr : pointer, len : uint) -> int:
+    use *
+    if not initialized:
+        return HWERR_NOTINIT
+    endif
+    if busy:
+        return HWERR_BUSY
+    endif
+
+    var cmdbuf : [5]uint8  // for fast fifo push we collect the bytes here
+    var cmdlen : uint = 1
+
+    // WARNING: no DUAL/QUAD support here!
+
+    // the requested 0x32 (quad page program) is converted to 0x02 = single page program:
+    if acmd & 0xFF == 0x32:
+        acmd = ((acmd & 0xFFFFFF00) | 0x02)
+    endif
+
+    cmdbuf[0] = (acmd & 0xFF)
+
+    if (srcptr == nil and len <> 0) or addrlen > 4:
+        return HWERR_PARAMS
+    endif
+    istx = true
+    byte_width = 1
+    dataptr = ^uint8(srcptr)
+    datalen = len
+    remainingbytes = datalen
+
+    regs.SSIENR = 0  // disable for re-configuration, also flushes the fifo-s
+
+    var cr0 : uint32 = (0
+        | (0 << 24) // SSTE: slave select toggle
+        | (0 << 21) // SPI_FRF(2): 0 = single, 1 = dual, 2 = quad
+        | (7 << 16) // DFS_32(5): 31 = 32-bit frames, 7 = 8-bit frames (will be set later)
+        | (0 << 12) // CFS(4): control frame size - ??? not documented
+        | (0 << 11) // SRL: shift register loop
+        | (0 << 10) // SLV_OE: slave output enable (???, not well documented)
+        | (1 << 8) // TMOD(2): 0 = tx+rx, 1 = transmit only
+        | (0 << 7) // SCPOL serial clock polarity
+        | (0 << 6) // SCPH: serial clock phase
+        | (0 << 4) //   FRF(2): ??? not documented, the SDK and the BOOTROM uses only the SPI_FRF field
+        | (0 << 0) //   DFS(4): ??? not documented, the SDK and the BOOTROM uses only the DFS_32 field
+    )
+
+    // the spi_cr0 is not used here (?)
+    var spi_cr0 : uint32 = (0
+        //    | ((acmd & 0xFF) << 24)  // XIP_CMD(8): instruction code in XIP mode when INST_L = 8-bit
+        | (0 << 24) // XIP_CMD(8): instruction code in XIP mode when INST_L = 8-bit
+        | (0 << 18) // SPI_RXDS_EN: read data strobe enable
+        | (0 << 17) // INST_DDR_EN
+        | (0 << 16) // SPI_DDR_EN
+        | (0 << 11) // WAIT_CYCLES(5)
+        | (0 << 8) // INST_L(2): 0 = no instruction, 2 = 8-bit instruction, 3 = 16-bit
+        | (0 << 2) // ADDR_L(4): in 4 bit increments
+        | (0 << 0) // TRANS_TYPE(2): 0 = all single, 1 = cmd single and addr multi-line, 2 = cmd and address multi-line
+    )
+
+    // no dummy support here
+
+    // address
+    addr_mode_len = (acmd >> QSPICM_ADDR_POS) & QSPICM_ADDR_SMASK
+    if addr_mode_len <> 0:
+        if addr_mode_len > 4:
+            addr_mode_len = addrlen  // default addrlen
+        endif
+
+        addrdata = address
+        var am_remaining : uint = addr_mode_len
+        var am_d : uint = address
+        while am_remaining <> 0:
+            cmdbuf[cmdlen] = (am_d >> (8 * (am_remaining - 1)))
+            cmdlen += 1
+            am_remaining -= 1
+        endwhile
+        addrdata = ((uint(cmdbuf[0]) << 24) | (address & 0xFFFFFF))
+    else:
+        addr_mode_len = 0
+        addrdata = 0
+    endif
+
+    if 4 == cmdlen  and len > 8  and (uint(srcptr) | len) & 3 == 0:  // use the 32-bit mode
+        // use 32 bit mode !
+        byte_width = 4
+        cr0 |= (31 << 16)  // DFS_32(5): 31 = 32 bit mode
+    endif
+
+    // push addr and command into the fifo
+
+    if byte_width > 1:
+        remaining_transfers = ((remainingbytes + 3) >> 2)
+    else:
+        remaining_transfers = remainingbytes
+    endif
+
+    dmaused = (remaining_transfers > 0)
+
+    regs.CTRLR0 = cr0
+    regs.SPI_CTRLR0 = spi_cr0
+    regs.CTRLR1 = 0  // no received bytes expected, one word will be put into the fifo
+
+    if dmaused:
+        regs.DMACR = SSI_DMACR_TDMAE_BITS  // enable only the TX DMA
+
+        xfer.bytewidth = byte_width
+        xfer.count = remaining_transfers
+        xfer.srcaddr = srcptr
+        xfer.flags = DMATR_BYTESWAP
+        txdma.PrepareTransfer(xfer)
+
+        remaining_transfers = 0
+    else:
+        regs.DMACR = 0
+    endif
+
+    // special start required here because if the TX FIFO goes empty
+    // the CS goes high, so for high speeds better to use 32-bit mode
+    // DMA is mandatory.
+
+    regs.SSIENR = 1  // enable
+
+    // fill the fifo with the command and address first:
+    if byte_width > 1:
+        regs.DR0 = addrdata
+    else:
+        var n : uint = 0
+        while n < cmdlen:
+            regs.DR0 = cmdbuf[n]
+            n += 1
+        endwhile
+    endif
+
+    if dmaused:
+        txdma.StartPreparedTransfer()
+    endif
+
+    // delayed slave enable required for higher transfer rates
+    regs.SER = 1  // starts the actual transfer
+
+    busy = true
+
+    return HWERR_OK
+endfunc
+
+func OHwQspi_impl.Run():
+    use *
+    if not busy:
+        return
+    endif
+
+    if dmaused:
+        if istx:
+            if txdma.Active():
+                return
+            endif
+        elif rxdma.Active():
+            return
+        endif
+    elif not istx:
+        // Drain unaligned multi-line reads in wire order, including a partial last word.
+        while remaining_transfers > 0:
+            if regs.SR & SSI_SR_RFNE_BITS == 0:
+                return
+            endif
+            var data : uint32 = regs.DR0
+            var n    : uint = 4
+            while n > 0  and remainingbytes > 0:
+                dataptr^ = data >> 24
+                data <<= 8
+                dataptr += 1
+                remainingbytes -= 1
+                n -= 1
+            endwhile
+            remaining_transfers -= 1
+        endwhile
+    endif
+
+    // DMA completion only means that the FIFO has been filled.
+    if regs.SR & (SSI_SR_BUSY_BITS | SSI_SR_TFE_BITS) <> SSI_SR_TFE_BITS:
+        return
+    endif
+    regs.SSIENR = 0  // disable to allow configuration
+    regs.SER = 0
+    busy = false
+endfunc

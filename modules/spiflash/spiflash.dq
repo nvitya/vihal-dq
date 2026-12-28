@@ -1,0 +1,620 @@
+/* -----------------------------------------------------------------------------
+ * This file is a part of the VIHAL project: https://github.com/nvitya/vihal
+ * Copyright (c) 2021 Viktor Nagy, nvitya
+ *
+ * This software is provided 'as-is', without any express or implied warranty.
+ * In no event will the authors be held liable for any damages arising from
+ * the use of this software. Permission is granted to anyone to use this
+ * software for any purpose, including commercial applications, and to alter
+ * it and redistribute it freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software. If you use this software in
+ *    a product, an acknowledgment in the product documentation would be
+ *    appreciated but is not required.
+ *
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.
+ *
+ * 3. This notice may not be removed or altered from any source distribution.
+ * --------------------------------------------------------------------------- */
+// file:     spiflash.h
+// brief:    SPI Flash Memory Handling with SPI/QSPI
+// created:  2021-10-29
+// authors:  nvitya
+// DQ adaptation of VIHAL serialflash/spiflash.h and spiflash.cpp.
+
+use ^/platform
+use ^/hwqspi
+use ^/hwerrors reexport
+use ^/hwspi
+
+const(int):
+    SERIALFLASH_STATE_READMEM  = 1
+    SERIALFLASH_STATE_WRITEMEM = 2
+    SERIALFLASH_STATE_ERASE    = 3
+endconst
+
+const SERIALFLASH_MAX_CHUNK : uint = 16 * 1024 * 1024
+
+object OSpiFlash:
+public
+    has4kerase : bool = false
+
+    // Required HW resources. Prefer an initialized QSPI controller.
+    spi  : OHwSpi = nil
+    qspi : OHwQspi = nil
+
+    idcode : uint = 0
+    bytesize : uint = 0  // auto-detected from JEDEC ID
+    initialized : bool = false
+    completed : bool = true
+    errorcode : int = 0
+
+    func Init() -> bool ..
+    func Run() ..
+    func WaitForComplete() ..
+    func StartReadMem(aaddr : uint, adstptr : pointer, alen : uint) -> bool ..
+    func StartEraseMem(aaddr : uint, alen : uint) -> bool ..
+    func StartWriteMem(aaddr : uint, asrcptr : pointer, alen : uint) -> bool ..  // must be erased before
+    func ReadIdCode() -> bool ..  // done automatically in Init
+    func ResetChip() ..
+
+private
+    state : int = 0
+    phase : int = 0
+    chunksize : uint
+    dataptr : ^byte
+    address : uint
+    remaining : uint
+    erasemask : uint
+    rxbuf : [4]byte
+    txbuf : [4]byte
+
+    func Start(astate : int, aaddr : uint, aptr : pointer, alen : uint) -> bool ..
+    func Complete(statuscode : int) ..
+    func EnableQuad() ..
+    func CmdRead() ..
+    func CmdProgramPage() ..
+    func CmdEraseBlock() ..
+    func CmdReadStatus() ..
+    func CmdWriteEnable() ..
+    func CmdFinished() -> bool ..
+
+private
+    // SPI command and optional 24-bit address, followed by full-duplex data.
+    spi_header : [4]byte
+    spi_headerlen : uint
+    spi_pos : uint
+    spi_len : uint
+    spi_src : ^byte
+    spi_dst : ^byte
+    spi_pending : bool = false
+    spi_busy : bool = false
+    func SpiStart(cmd : byte, withaddr : bool, src : ^byte, dst : ^byte, len : uint) -> int ..
+    func SpiFinished() -> bool ..
+    func SpiRun() ..
+    func SpiWaitFinish() ..
+endobject
+
+implementation
+
+#ifndef HW_DMA_MAX_COUNT
+const HW_DMA_MAX_COUNT : uint = 32768  // VIHAL default for ARM
+#endif
+
+func OSpiFlash.Init() -> bool:
+    use *
+
+    initialized = false
+
+    if qspi <> nil  and qspi.initialized:
+        // using qspi
+    elif spi <> nil  and spi.initialized:
+        // using spi
+    else:
+        return false
+    endif
+
+    // The first ID read might be invalid. Retry up to three more times.
+    var tries : uint = 0
+    while not ReadIdCode():
+        tries += 1
+        if tries >= 4:
+            return false
+        endif
+    endwhile
+
+    // The capacity byte is specially coded on some chips.
+    var sizeshift : uint = (idcode >> 16) & 0xFF
+    if sizeshift >= 0x20:
+        sizeshift -= 6
+    endif
+
+    bytesize = (1 << sizeshift)
+
+    if qspi <> nil  and qspi.multi_line_count == 4:
+        EnableQuad() // might switch back to dual
+    endif
+
+    erasemask = 0xFFFF
+    if has4kerase:
+        erasemask = 0x0FFF
+    endif
+    initialized = true
+    return true
+endfunc
+
+func OSpiFlash.EnableQuad():
+    use *
+
+    // The Quad mode must be enabled (switch HOLD and WP pins to IO2 and IO3)
+    // This is done usually with status register write but the bit number is manufacturer specific
+
+    var qenable     : uint = 0
+    var qenable_len : uint = 0
+    var qenable_cmd : byte = 0x01  // write register
+
+    var mnfid : byte = idcode & 0xFF
+
+    if 0x9D == mnfid or 0xC2 == mnfid:
+        // 0x9D = ISSI
+        // 0xC2 = MXIC / Macronix
+        // Quad enable is status bit 6
+        qenable = 0x40
+        qenable_len = 1
+    elif 0xEF == mnfid:  // winbond
+        // Quad enable is status register bit 9
+        qenable = 0x200
+        qenable_len = 2
+    elif 0x20 == mnfid:  // micron
+        qenable_cmd = 0x61  // enhanced volatile configuration register
+        qenable_len = 1
+        qenable = 0xF7  // bit4: 0 = disable RESET and HOLD, 1 = enable reset and hold
+    else:
+        // unknown SPI chip hardware
+        qspi.multi_line_count = 2  // falling back to dual mode
+    endif
+
+    if qenable_len <> 0:
+        CmdWriteEnable()
+        qspi.WaitFinish()
+
+        qspi.StartWriteData(qenable_cmd, 0, %qenable, qenable_len)
+        qspi.WaitFinish()
+
+        if 0x01 == qenable_cmd:
+            while true:
+                CmdReadStatus()
+                qspi.WaitFinish()
+                if rxbuf[0] & 1 == 0:
+                    break
+                endif
+            endwhile
+        endif
+    endif
+endfunc
+
+func OSpiFlash.ReadIdCode() -> bool:
+    use *
+    if qspi <> nil:
+        qspi.StartReadData(0x9F, 0, %rxbuf[0], 4)
+        qspi.WaitFinish()
+    else:
+        SpiStart(0x9F, false, nil, %rxbuf[0], 4)
+        SpiWaitFinish()
+    endif
+    // JEDEC manufacturer, memory type, capacity in wire order.
+    idcode = rxbuf[0] | (rxbuf[1] << 8) | (rxbuf[2] << 16)
+    if idcode == 0 or idcode == 0xFFFFFF:
+        return false  // SPI communication error
+    endif
+    return true
+endfunc
+
+func OSpiFlash.ResetChip():
+    // Reset enable, then reset memory, with a separate CS pulse for each.
+    if qspi <> nil:
+        qspi.StartWriteData(0x66, 0, nil, 0)
+        qspi.WaitFinish()
+
+        qspi.StartWriteData(0x99, 0, nil, 0)
+        qspi.WaitFinish()
+    else:
+        SpiStart(0x66, false, nil, nil, 0)
+        SpiWaitFinish()
+
+        SpiStart(0x99, false, nil, nil, 0)
+        SpiWaitFinish()
+    endif
+endfunc
+
+func OSpiFlash.StartReadMem(aaddr : uint, adstptr : pointer, alen : uint) -> bool:
+    use *
+    return Start(SERIALFLASH_STATE_READMEM, aaddr, adstptr, alen)
+endfunc
+
+func OSpiFlash.StartWriteMem(aaddr : uint, asrcptr : pointer, alen : uint) -> bool:
+    use *
+    return Start(SERIALFLASH_STATE_WRITEMEM, aaddr, asrcptr, alen)
+endfunc
+
+func OSpiFlash.StartEraseMem(aaddr : uint, alen : uint) -> bool:
+    use *
+    return Start(SERIALFLASH_STATE_ERASE, aaddr, nil, alen)
+endfunc
+
+func OSpiFlash.Start(astate : int, aaddr : uint, aptr : pointer, alen : uint) -> bool:
+    use *
+    if not initialized:
+        Complete(HWERR_NOTINIT)
+        return false
+    endif
+    if not completed:
+        Complete(HWERR_BUSY)
+        return false
+    endif
+
+    errorcode = HWERR_OK
+    if alen == 0:
+        return true
+    endif
+    if astate <> SERIALFLASH_STATE_ERASE and aptr == nil:
+        errorcode = HWERR_PARAMS
+        return false
+    endif
+    // Do not wrap a short address onto the beginning of the flash.
+    var addrbytes : uint = 3
+    if qspi <> nil:
+        addrbytes = qspi.addrlen
+    endif
+    if addrbytes == 0 or addrbytes > 4:
+        errorcode = HWERR_PARAMS
+        return false
+    endif
+    var limit : uint = bytesize
+    if addrbytes < 4:
+        var addrspace : uint = 1 << (8 * addrbytes)
+        if limit > addrspace:
+            limit = addrspace
+        endif
+    endif
+    if aaddr >= limit or alen > limit - aaddr:
+        errorcode = HWERR_PARAMS
+        return false
+    endif
+
+    dataptr = ^byte(aptr)
+    address = aaddr
+    remaining = alen
+    state = astate
+    phase = 0
+    completed = false
+
+    Run()
+    return errorcode == HWERR_OK
+endfunc
+
+func OSpiFlash.WaitForComplete():
+    while not completed:
+        Run()
+    endwhile
+endfunc
+
+func OSpiFlash.Complete(statuscode : int):
+    completed = true
+    errorcode = statuscode
+    state = 0  // idle
+endfunc
+
+func OSpiFlash.Run():
+    use *
+    if qspi <> nil:
+        qspi.Run()
+    elif spi <> nil:
+        SpiRun()
+    else:
+        return
+    endif
+
+    if 0 == state:  // idle
+        return
+    endif
+
+    if SERIALFLASH_STATE_READMEM == state:  // read memory
+        if 0 == phase:  // start read next data chunk
+            if remaining == 0:
+                Complete(0)  // finished.
+                return
+            endif
+            // start data phase
+            chunksize = SERIALFLASH_MAX_CHUNK
+            if qspi <> nil  and chunksize > HW_DMA_MAX_COUNT:
+                chunksize = HW_DMA_MAX_COUNT
+            endif
+            if chunksize > remaining:
+                chunksize = remaining
+            endif
+            CmdRead()
+            ++phase
+        elif 1 == phase:  // wait for completion
+            if CmdFinished():
+                // read next chunk
+                address   += chunksize
+                dataptr   += chunksize
+                remaining -= chunksize
+                phase = 0
+                Run()  // phase jump
+                return
+            endif
+            // TODO: timeout handling
+        endif
+
+    elif SERIALFLASH_STATE_WRITEMEM == state:  // write memory
+        if 0 == phase:  // write next chunk
+            if remaining == 0:
+                Complete(0)  // finished.
+                return
+            endif
+            CmdWriteEnable()
+            ++phase
+        elif 1 == phase:  // write data
+            if not CmdFinished():
+                return
+            endif
+            chunksize = 256 - (address & 0xFF)  // page size
+            if chunksize > remaining:
+                chunksize = remaining
+            endif
+            CmdProgramPage()
+            ++phase
+        elif 2 == phase:  // wait for page write completition
+            if CmdFinished():
+                CmdReadStatus()  // read status register, repeat until BUSY flag is set
+                ++phase
+            endif
+        elif 3 == phase:
+            if not CmdFinished():
+                return
+            endif
+            if rxbuf[0] & 1 <> 0:  // busy
+                // repeat status register read
+                CmdReadStatus()
+                return
+            endif
+            // Write finished.
+            address   += chunksize
+            dataptr   += chunksize
+            remaining -= chunksize
+            phase = 0
+            Run()  // phase jump
+            // TODO: timeout
+        endif
+
+    elif SERIALFLASH_STATE_ERASE == state:  // erase memory
+        if 0 == phase:  // initialization
+            // Correct the start address and round up to whole sectors or blocks.
+            remaining += address & erasemask
+            address   &= ~erasemask
+            // round up to 4k the data length
+            remaining = (remaining + erasemask) & ~erasemask
+            ++phase
+        elif 1 == phase:  // erase next sector
+            if remaining == 0:
+                Complete(0)  // finished.
+                return
+            endif
+            // set write enable first
+            CmdWriteEnable()
+            ++phase
+        elif 2 == phase:  // erase sector / block
+            if not CmdFinished():  // write enable finished ?
+                return
+            endif
+            CmdEraseBlock()  // chunksize will be set
+            ++phase
+        elif 3 == phase:  // wait for erase command completition
+            if not CmdFinished():
+                return
+            endif
+            // read status register, repeat until BUSY flag is set
+            CmdReadStatus()
+            ++phase
+        elif 4 == phase:
+            if not CmdFinished():
+                return
+            endif
+            if rxbuf[0] & 1 <> 0:  // busy
+                // repeat status register read
+                // TODO: timeout
+                CmdReadStatus()
+                return
+            endif
+            // erase finished.
+            if chunksize > remaining:
+                chunksize = remaining
+            endif
+            address   += chunksize
+            remaining -= chunksize
+            phase = 1
+            Run()  // phase jump
+            return
+        endif
+    endif
+endfunc
+
+func OSpiFlash.CmdFinished() -> bool:
+    if qspi <> nil:
+        return qspi.Finished()
+    else:
+        return SpiFinished()
+    endif
+endfunc
+
+func OSpiFlash.CmdReadStatus():
+    rxbuf[0] = 0xFF
+    rxbuf[1] = 0xFF
+    rxbuf[2] = 0xFF
+    rxbuf[3] = 0xFF
+    if qspi <> nil:
+        qspi.StartReadData(0x05, 0, %rxbuf[0], 4)  // Some QSPI drivers support only 32-bit access.
+    else:
+        SpiStart(0x05, false, nil, %rxbuf[0], 1)
+    endif
+endfunc
+
+func OSpiFlash.CmdWriteEnable():
+    if qspi <> nil:
+        qspi.StartWriteData(0x06, 0, nil, 0)
+    else:
+        SpiStart(0x06, false, nil, nil, 0)
+    endif
+endfunc
+
+func OSpiFlash.CmdRead():
+    use *
+    if qspi <> nil:
+        if qspi.multi_line_count == 4:
+            // 0x6B is safer
+            qspi.StartReadData(0x6B | QSPICM_SSM | QSPICM_ADDR | QSPICM_DUMMYC8, address, dataptr, chunksize)
+
+            // the 0xEB does not work sometime, requires mode implementation
+            // qspi.StartReadData(0xEB | QSPICM_SMM | QSPICM_ADDR3 | QSPICM_MODE1 | QSPICM_DUMMY2, address, dataptr, chunksize);
+        elif qspi.multi_line_count == 2:
+            // 0x3B is safer
+            qspi.StartReadData(0x3B | QSPICM_SSM | QSPICM_ADDR | QSPICM_DUMMYC8, address, dataptr, chunksize)
+
+            // 0xBB does not work sometime, requires mode impementation and enable quad command (?)
+            // qspi.StartReadData(0xBB | QSPICM_SMM | QSPICM_ADDR | QSPICM_MODE1, address, dataptr, chunksize);
+        else:
+            qspi.StartReadData(0x0B | QSPICM_SSS | QSPICM_ADDR | QSPICM_DUMMYC8, address, dataptr, chunksize)
+        endif
+    else:
+        // normal read command up to 30 MHz, no dummy
+        SpiStart(0x03, true, nil, dataptr, chunksize)
+    endif
+endfunc
+
+func OSpiFlash.CmdProgramPage():
+    use *
+    if qspi <> nil:
+        var cmd : uint = 0x02 | QSPICM_SSS
+        var mnfid : byte = idcode & 0xFF
+        // Avoid quad page program on Macronix and Micron (extremely slow on Micron).
+        if qspi.multi_line_count == 4
+           and mnfid <> 0xC2
+           and mnfid <> 0x20
+        :
+            cmd = 0x32 | QSPICM_SSM
+        endif
+        qspi.StartWriteData(cmd | QSPICM_ADDR, address, dataptr, chunksize)
+    else:
+        SpiStart(0x02, true, dataptr, nil, chunksize)
+    endif
+endfunc
+
+func OSpiFlash.CmdEraseBlock():
+    use *
+    // Use a 64 KiB block only when the entire block fits in the remaining range.
+    var cmd : uint = 0xD8
+    chunksize = 0x10000
+    if has4kerase and ((address & 0xFFFF) <> 0 or remaining < 0x10000):
+        cmd = 0x20  // 4 KiB sector erase
+        chunksize = 0x1000
+    endif
+    if qspi <> nil:
+        qspi.StartWriteData(cmd | QSPICM_SSS | QSPICM_ADDR, address, nil, 0)
+    else:
+        SpiStart(cmd, true, nil, nil, 0)
+    endif
+endfunc
+
+// The DQ SPI interface exposes individual frames. Keep CS asserted for
+// the whole transaction and consume one RX byte for every byte sent.
+func OSpiFlash.SpiStart(cmd : byte, withaddr : bool, src : ^byte, dst : ^byte, len : uint) -> int:
+    use *
+    if spi == nil or not spi.initialized:
+        return HWERR_NOTINIT
+    endif
+    if spi_busy:
+        return HWERR_BUSY
+    endif
+    if spi.databits <> 8 or spi.tx_only:
+        return HWERR_PARAMS
+    endif
+    spi_header[0] = cmd
+    spi_headerlen = 1
+    if withaddr:
+        spi_header[1] = address >> 16
+        spi_header[2] = address >> 8
+        spi_header[3] = address
+        spi_headerlen = 4
+    endif
+    spi_pos = 0
+    spi_len = spi_headerlen + len
+    spi_src = src
+    spi_dst = dst
+    spi_pending = false
+    spi_busy = true
+    if spi.manualcspin <> nil:
+        spi.manualcspin.Set0()
+    else:
+        spi.SetCs(0)
+    endif
+    return HWERR_OK
+endfunc
+
+func OSpiFlash.SpiFinished() -> bool:
+    return not spi_busy
+endfunc
+
+func OSpiFlash.SpiRun():
+    if not spi_busy:
+        return
+    endif
+
+    while spi_pos < spi_len:
+        var data : byte = 0xFF
+        if not spi_pending:
+            if spi_pos < spi_headerlen:
+                data = spi_header[spi_pos]
+            elif spi_src <> nil:
+                data = spi_src^
+            endif
+            if not spi.TrySendData(data):
+                return
+            endif
+            spi_pending = true
+        endif
+        if not spi.TryRecvData(%data):
+            return
+        endif
+        spi_pending = false
+        if spi_pos >= spi_headerlen:
+            if spi_dst <> nil:
+                spi_dst^ = data
+                spi_dst += 1
+            endif
+            if spi_src <> nil:
+                spi_src += 1
+            endif
+        endif
+        spi_pos += 1
+    endwhile
+
+    if not spi.SendFinished():
+        return
+    endif
+    if spi.manualcspin <> nil:
+        spi.manualcspin.Set1()
+    else:
+        spi.SetCs(1)
+    endif
+    spi_busy = false
+endfunc
+
+func OSpiFlash.SpiWaitFinish():
+    while spi_busy:
+        SpiRun()
+    endwhile
+endfunc
