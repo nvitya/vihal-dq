@@ -1,0 +1,264 @@
+/* This file is a part of the VIHAL project: https://github.com/nvitya/vihal
+ * Copyright (c) 2021 Viktor Nagy, nvitya
+ *
+ * This software is provided 'as-is', without any express or implied warranty.
+ * In no event will the authors be held liable for any damages arising from
+ * the use of this software. Permission is granted to anyone to use this
+ * software for any purpose, including commercial applications, and to alter
+ * it and redistribute it freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software. If you use this software in
+ *    a product, an acknowledgment in the product documentation would be
+ *    appreciated but is not required.
+ *
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.
+ *
+ * 3. This notice may not be removed or altered from any source distribution.
+ * --------------------------------------------------------------------------- */
+/*
+ *  file:     hwclkctrl_rp.cpp
+ *  brief:    RP MCU Clock / speed setup
+ *  version:  1.00
+ *  date:     2021-12-19
+ *  authors:  nvitya
+*/
+// DQ adaptation of VIHAL hwclk_rp.cpp
+
+use ^/platform
+use ^/core/hwclk_pre reexport
+
+func HwClkInit(external_clock_hz : uint, target_speed_hz : uint) -> bool ..
+
+implementation
+
+use ./rp_utils
+
+func HwClkStartExtOsc(aextspeed : uint):
+    XOSC.STATUS = (1 << 24)  // clear badwrite
+    XOSC.CTRL = 0x00FABAA0  // enable with Freq range 1-15 MHz
+    while 0 == (XOSC.STATUS & (1 << 31)):
+        // wait until it is stable
+    endwhile
+endfunc
+
+func HwClkPrepareHispeed(acpuspeed : uint):
+    // nothing to do, no internal flash memory or voltage scaling
+endfunc
+
+func HwClkSetupPll(pll : ^PLL_SYS_Type, basespeed : uint, target_speed_hz : uint) -> bool:
+    var tmp : uint32
+
+    // PLL CONSTRAINTS:
+    // Reference clock frequency min=5MHz, max=800MHz
+    // Feedback divider min=16, max=320
+    // VCO frequency min=400MHz, max=1600MHz
+
+    // VCO freq      = (input_freq div input_div) * input_mul
+    // pll_out_freq  = (input_freq div input_div) * input_mul div (pll_postdiv1 * pll_postdiv2)
+
+    // Prefer target speed * 12 as in VIHAL. Search for an exact
+    // divisor pair when that would exceed the VCO limit (e.g. 150 MHz).
+    var pll_postdiv1 : uint = 6
+    var pll_postdiv2 : uint = 2
+    var vco_freq : uint = target_speed_hz * 12
+    if vco_freq < 400000000 or vco_freq > 1600000000 or vco_freq mod basespeed <> 0:
+        var max_div : uint = 1600000000 div target_speed_hz
+        pll_postdiv1 = 7
+        while pll_postdiv1 > 0:
+            pll_postdiv2 = pll_postdiv1
+            // Limit the product before multiplication to avoid 32-bit overflow.
+            if pll_postdiv1 * pll_postdiv2 > max_div:
+                pll_postdiv2 = max_div div pll_postdiv1
+            endif
+            while pll_postdiv2 > 0:
+                vco_freq = target_speed_hz * pll_postdiv1 * pll_postdiv2
+                if vco_freq >= 400000000 and vco_freq <= 1600000000 and vco_freq mod basespeed == 0:
+                    break
+                endif
+                pll_postdiv2 -= 1
+            endwhile
+            if pll_postdiv2 > 0:
+                break
+            endif
+            pll_postdiv1 -= 1
+        endwhile
+        if pll_postdiv1 == 0:
+            return false
+        endif
+    endif
+
+    // handle input
+    var input_div : uint32 = 1
+    var input_mul : uint32 = vco_freq div basespeed
+
+    pll.PRIM = ((pll_postdiv1 << 16) | (pll_postdiv2 << 12))
+    pll.FBDIV_INT = input_mul
+
+    tmp = pll.CS
+    tmp &= ~(0x3F | (1 << 8))  // clear refdiv and bypass
+    tmp |= input_div
+    pll.CS = tmp
+
+    // turn on the power...
+    tmp = pll.PWR
+
+    // first turn all off
+    tmp |= (0
+        | (1 << 5) // VCOPD
+        | (1 << 3) // POSTDIVPD
+        | (1 << 2) // DSMPD
+        | (1 << 0) // PD
+        )
+
+    pll.PWR = tmp
+
+    var n : uint = 0
+    while n < 100:
+        __NOP()
+        n += 1
+    endwhile
+
+    tmp &= ~((1 << 5) | (1 << 0))  // enable PLL and VCO
+    pll.PWR = tmp
+
+    while (pll.CS & (1 << 31)) == 0:  // LOCK
+        __NOP()
+    endwhile
+
+    tmp &= ~(1 << 3)  // enable post divider
+    pll.PWR = tmp
+    return true
+endfunc
+
+func HwClkInit(external_clock_hz : uint, target_speed_hz : uint) -> bool:
+    SystemCoreClock = MCU_INTERNAL_RC_SPEED
+
+    var tmp : uint32
+
+    // switch the reference clock to ring osc
+    tmp = CLOCKS.CLK_REF_CTRL
+    tmp &= ~(3)
+    CLOCKS.CLK_REF_CTRL = tmp
+
+    // switch back to ref_clk (driven by the ring oscillator)
+    CLOCKS.CLK_SYS_CTRL &= ~(1)  // select the clk_ref
+    while 0 == (CLOCKS.CLK_SYS_SELECTED & 1):
+        __NOP()
+    endwhile
+
+    // now it is safe to modify the PLLs
+
+    if external_clock_hz == 0:
+        // No external crystal, the PLL cannot use the ring oscillator.
+        SystemCoreClock = MCU_INTERNAL_RC_SPEED
+      #ifdef MCUSF_20
+        WATCHDOG.TICK = (0
+            | ((MCU_INTERNAL_RC_SPEED div 1000000) << 0)
+            | (1 << 9))
+      #endif
+        CLOCKS.CLK_PERI_CTRL = (1 << 11)  // enable clk_sys for peripherals
+        return true
+    endif
+
+    var basespeed : uint = (external_clock_hz & HWCLK_EXTCLK_MASK)
+
+    if basespeed < 5000000 or basespeed > 15000000 or target_speed_hz == 0 or target_speed_hz > MAX_CLOCK_SPEED:
+        return false
+    endif
+    HwClkStartExtOsc(external_clock_hz)
+
+    tmp = CLOCKS.CLK_REF_CTRL
+    tmp &= ~(3)
+    tmp |= 2  // select XOSC for the reference clock
+    CLOCKS.CLK_REF_CTRL = tmp
+
+    HwClkPrepareHispeed(target_speed_hz)
+
+  #ifdef MCUSF_20
+    // prepare the 1 us timer, it uses always the crystal reference
+    WATCHDOG.TICK = (0
+        | ((basespeed div 1000000) << 0)
+        | (1 << 9))
+
+  #else
+    // prepare all the 1 us timers, it uses always the crystal reference
+    TICKS.PROC0_CYCLES = 1
+    TICKS.PROC0_CTRL = 1  // enable
+    TICKS.PROC1_CYCLES = 1
+    TICKS.PROC1_CTRL = 1  // enable
+    TICKS.RISCV_CYCLES = 1
+    TICKS.RISCV_CTRL = 1  // enable
+
+    var tick_1us : uint32 = (basespeed div 1000000 div 2)  // Why the /2 is required ??
+    TICKS.TIMER0_CYCLES = tick_1us
+    TICKS.TIMER0_CTRL = 1  // enable
+    TICKS.TIMER1_CYCLES = tick_1us
+    TICKS.TIMER1_CTRL = 1  // enable
+  #endif
+
+    RpResetControl(RESETS_RESET_PLL_SYS_BITS, true)
+    RpResetControl(RESETS_RESET_PLL_SYS_BITS, false)
+
+    if not HwClkSetupPll(PLL_SYS, basespeed, target_speed_hz):
+        return false
+    endif
+
+    // select the pll for the system clock
+    tmp = CLOCKS.CLK_SYS_CTRL
+    tmp &= ~((7 << 5) | (1 << 0))  // select the PLL, keep with reference
+    CLOCKS.CLK_SYS_CTRL = tmp
+    var n : uint = 0
+    while n < 10:
+        __NOP()
+        n += 1
+    endwhile
+    tmp |= 1  // switch to PLL
+    CLOCKS.CLK_SYS_CTRL = tmp
+
+    while (CLOCKS.CLK_SYS_SELECTED & 2) == 0:
+        __NOP()
+    endwhile
+    // Now running at high speed.
+    SystemCoreClock = target_speed_hz
+
+    // set the peripheral clocks
+    tmp = CLOCKS.CLK_PERI_CTRL
+    tmp &= ~(7 << 5)  // 0 = clk_sys
+    tmp |= (1 << 11)  // enable
+    CLOCKS.CLK_PERI_CTRL = tmp
+
+    // setup the USB PLL and set to the USB clock source
+
+    CLOCKS.CLK_USB_CTRL &= ~(1 << 11)  // disable the generator
+    while 0 == (CLOCKS.CLK_USB_SELECTED & 1):
+        __NOP()
+    endwhile
+
+    RpResetControl(RESETS_RESET_PLL_USB_BITS, true)
+    RpResetControl(RESETS_RESET_PLL_USB_BITS, false)
+    if not HwClkSetupPll(PLL_USB, basespeed, 48000000):
+        return false
+    endif
+
+  #ifdef MCUSF_20
+    CLOCKS.CLK_USB_DIV = (1 << 8)
+  #else
+    CLOCKS.CLK_USB_DIV = (1 << 16)
+  #endif  // set the divisor to 1
+
+    tmp = CLOCKS.CLK_USB_CTRL
+    tmp &= ~((1 << 20) | (3 << 16) | (7 << 5))  // clear the bitfields (NUDGE, PHASE, AUXSRC)
+    tmp |= (0 << 5)  // AUXSRC(3): 0 = USB PLL
+    CLOCKS.CLK_USB_CTRL = tmp
+    n = 0
+    while n < 10:
+        __NOP()
+        n += 1
+    endwhile
+    tmp |= (1 << 11)  // turn on the generator
+    CLOCKS.CLK_USB_CTRL = tmp
+
+    return true
+endfunc

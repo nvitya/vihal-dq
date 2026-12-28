@@ -1,0 +1,11 @@
+// included from rp_mcus.dqi
+
+const HWIMPL_ROOT : rostr = "\{DQ.PKGNAME}/armm/rp"
+
+const HWCLK_IMPL    : rostr = "\{HWIMPL_ROOT}/hwclk_rp"
+const HWCLKCNT_IMPL : rostr = "\{HWIMPL_ROOT}/hwclkcnt_rp"
+const HWPINS_IMPL   : rostr = "\{HWIMPL_ROOT}/hwpins_rp"
+const HWUART_IMPL   : rostr = "\{HWIMPL_ROOT}/hwuart_rp"
+
+// finish the vihal configuration with the platform
+#include "../armm_platform.dqi"

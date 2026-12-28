@@ -1,0 +1,66 @@
+/* -----------------------------------------------------------------------------
+ * This file is a part of the VIHAL project: https://github.com/nvitya/vihal
+ * Copyright (c) 2021 Viktor Nagy, nvitya
+ *
+ * This software is provided 'as-is', without any express or implied warranty.
+ * In no event will the authors be held liable for any damages arising from
+ * the use of this software. Permission is granted to anyone to use this
+ * software for any purpose, including commercial applications, and to alter
+ * it and redistribute it freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software. If you use this software in
+ *    a product, an acknowledgment in the product documentation would be
+ *    appreciated but is not required.
+ *
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.
+ *
+ * 3. This notice may not be removed or altered from any source distribution.
+ * --------------------------------------------------------------------------- */
+/*
+ *  file:     rp_utils.cpp
+ *  brief:    RP utilities
+ *  version:  1.00
+ *  date:     2021-12-19
+ *  authors:  nvitya
+*/
+// DQ adaptation of VIHAL rp_utils.cpp
+
+use ^/platform
+
+#ifdef MCUSF_20
+const(uint32):
+    RESETS_RESET_IO_BANK0_BITS     = 0x00000020
+    RESETS_RESET_PADS_BANK0_BITS   = 0x00000100
+    RESETS_RESET_PLL_SYS_BITS      = 0x00001000
+    RESETS_RESET_PLL_USB_BITS      = 0x00002000
+    RESETS_RESET_PWM_BITS          = 0x00004000
+    RESETS_RESET_UART0_BITS        = 0x00400000
+    RESETS_RESET_UART1_BITS        = 0x00800000
+endconst
+#else
+const(uint32):
+    RESETS_RESET_IO_BANK0_BITS     = 0x00000040
+    RESETS_RESET_PADS_BANK0_BITS   = 0x00000200
+    RESETS_RESET_PLL_SYS_BITS      = 0x00004000
+    RESETS_RESET_PLL_USB_BITS      = 0x00008000
+    RESETS_RESET_PWM_BITS          = 0x00010000
+    RESETS_RESET_UART0_BITS        = 0x04000000
+    RESETS_RESET_UART1_BITS        = 0x08000000
+endconst
+#endif
+
+func RpResetControl(reset_mask : uint32, aset : bool):
+    // Atomic SET / CLR aliases leave unrelated peripherals alone.
+    if aset:
+        const alias_regs :? = ^RESETS_Type(RESETS_BASE + 0x2000)
+        alias_regs.RESET = reset_mask
+    else:
+        const alias_regs :? = ^RESETS_Type(RESETS_BASE + 0x3000)
+        alias_regs.RESET = reset_mask
+        // Wait until the peripheral is ready after removing reset.
+        while (RESETS.RESET_DONE & reset_mask) <> reset_mask:
+        endwhile
+    endif
+endfunc
