@@ -51,6 +51,7 @@ SECTIONS
     FILL(0xFF)
     KEEP(*(.bl_second_stage_start))
     KEEP(*(.bl_second_stage))
+    ASSERT(. - ORIGIN(BLSTAGE2) <= 252, "RP2040 stage 2 overlaps the boot ROM CRC")
     FILL(0xFF)
 	. = ALIGN(256);
   } > BLSTAGE2 AT > TEXT

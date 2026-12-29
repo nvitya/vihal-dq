@@ -1,0 +1,116 @@
+/* This file is a part of the VIHAL project: https://github.com/nvitya/vihal
+ * Copyright (c) 2021 Viktor Nagy, nvitya
+ *
+ * This software is provided 'as-is', without any express or implied warranty.
+ * In no event will the authors be held liable for any damages arising from
+ * the use of this software. Permission is granted to anyone to use this
+ * software for any purpose, including commercial applications, and to alter
+ * it and redistribute it freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software. If you use this software in
+ *    a product, an acknowledgment in the product documentation would be
+ *    appreciated but is not required.
+ *
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.
+ *
+ * 3. This notice may not be removed or altered from any source distribution.
+ * --------------------------------------------------------------------------- */
+// DQ adaptation of VIHAL bl_second_stage.cpp for the RP2040.
+// The ROM copies 256 bytes to SRAM5. The last word holds the CRC.
+
+use ^/platform
+use ^/app_header
+
+[[external]] var __bl_stage2_src : uint  // linker symbol, only its address is valid
+
+
+implementation
+
+
+// Pass the SSI base in a register so Thumb loads and stores use short offsets.
+[[section('.bl_second_stage'), optimize('z'), used, noinline]]
+func FlashRead(regs : ^SSI_Type, address : uint, dst : ^byte, length : uint):
+    // Disable SSI for further config
+    regs.SSIENR = 0
+    // Clear sticky errors (clear-on-read) before starting a new transfer.
+    var status : [[volatile]] uint
+    status = regs.SR
+    status = regs.ICR
+
+    regs.CTRLR0 = (0
+        | (0  << 24)  // SSTE: slave select toggle
+        | (0  << 21)  // SPI_FRF(2): 0 = single, 1 = dual, 2 = quad
+        | (7  << 16)  // DFS_32(5): 31 = 32 bit frames
+        | (0  << 12)  // CFS(4): control frame size
+        | (0  << 11)  // SRL: shift register loop
+        | (0  << 10)  // SLV_OE: slave output enable (???, not well documented)
+        | (3  <<  8)  // TMOD(2): 0 = transmit+receive, 3 = eeprom mode: RX starts after control data
+        | (0  <<  7)  // SCPOL serial clock polarity
+        | (0  <<  6)  // SCPH: serial clock phase
+        | (0  <<  4)  //   FRF(2): ??? not documented, the SDK and the BOOTROM uses only the SPI_FRF field
+        | (0  <<  0)  //   DFS(4): ??? not documented, the SDK and the BOOTROM uses only the DFS_32 field
+    )
+    regs.SPI_CTRLR0 = (0
+        | (0  << 24)  // XIP_CMD(8): instruction code in XIP mode when INST_L = 8-bit
+        | (0  << 18)  // SPI_RXDS_EN: read data strobe enable
+        | (0  << 17)  // INST_DDR_EN
+        | (0  << 16)  // SPI_DDR_EN
+        | (0  << 11)  // WAIT_CYCLES(5)
+        | (2  <<  8)  // INST_L(2): 0 = no instruction, 2 = 8-bit instruction, 3 = 16-bit
+        | (6  <<  2)  // ADDR_L(4): in 4 bit increments
+        | (0  <<  0)  // TRANS_TYPE(2): 0 = all single, 1 = cmd single and addr multi-line, 2 = cmd and address multi-line
+    )
+
+    regs.DMACR  = 0
+    regs.CTRLR1 = length - 1
+    regs.SER    = 1
+    regs.SSIENR = 1
+
+    regs.DR0 = 0x03
+    regs.DR0 = (address >> 16) & 0xFF
+    regs.DR0 = (address >> 8) & 0xFF
+    regs.DR0 = address & 0xFF
+
+    var limit : ^byte = dst + length
+    while dst < limit:
+        if regs.SR & 8 <> 0:  // RX FIFO not empty
+            dst^ = regs.DR0
+            ++dst
+        endif
+    endwhile
+    regs.SSIENR = 0
+endfunc
+
+type FEntry = func()
+
+[[section('.bl_second_stage_start'), optimize('z'), cexport, used]]
+func bl_second_stage_start():
+    SSI.SSIENR = 0
+    SSI.BAUDR = 4
+
+    var header : SAppHeader // no init here
+    header.signature = 0    // this is required to avoid DQ no-init check
+    var address : uint = SELF_FLASHING_SPI_ADDR
+    FlashRead(SSI, address, ^byte(%header), SizeOf(header))
+    if header.signature == APP_HEADER_SIGNATURE:
+        var dst : ^byte = ^byte(header.addr_load)
+        var remaining : uint = header.length
+        while remaining <> 0:
+            var chunk : uint = remaining
+            if chunk > 16384:
+                chunk = 16384
+            endif
+            FlashRead(SSI, address, dst, chunk)
+            address += chunk
+            dst += chunk
+            remaining -= chunk
+        endwhile
+        var entry : FEntry = FEntry(pointer(header.addr_entry))
+        entry()
+    endif
+
+    while true:
+    endwhile
+endfunc

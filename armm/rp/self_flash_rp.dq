@@ -50,7 +50,7 @@ const SELFFLASH_BUFSIZE : uint = 256
 
 #if Defined(MCUSF_20)
 
-[[external]] var __bl_stage2_src : uint  // linker symbol, only its address is valid
+use ./bl_second_stage_2040
 
 // CRC32 calculation algorithm identical to "rp_st2_crc.S" in the pico-bootrom repostitory
 
@@ -68,6 +68,9 @@ func PicoBootRomCrc(data : ^byte, length : uint, seed : uint32) -> uint32:
     endfor
 endfunc
 
+// The first bytes passed to UpdateFlash must be the header read by stage 2.
+var apph : SAppHeader [[used, section('.application_header')]]
+
 // do self flashing using the flash writer
 func SelfFlashSpi(spiflash : OSpiFlash) -> bool:
 
@@ -75,12 +78,11 @@ func SelfFlashSpi(spiflash : OSpiFlash) -> bool:
 
     // Using the flash writer to first compare the flash contents:
     var flashupdater <- OSpiFlashUpdater(spiflash, %localbuf[0], SizeOf(localbuf))
-    var apph : SAppHeader
 
     apph.signature = APP_HEADER_SIGNATURE
     apph.addr_load = SELF_FLASHING_RAM_ADDR
     apph.length = ((3 + uint(%__app_image_end) - SELF_FLASHING_RAM_ADDR) & 0x0FFFFFFC)
-    apph.addr_entry = uint(cold_entry)
+    apph.addr_entry = uint(%cold_entry)
 
     PrintLn("Self-Flashing Main Code:")
     PrintLn("  mem = {08X} -> flash = {08X}, len = {} ...", [SELF_FLASHING_RAM_ADDR, SELF_FLASHING_SPI_ADDR, apph.length])
