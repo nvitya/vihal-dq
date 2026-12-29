@@ -90,8 +90,8 @@ func bl_second_stage_start():
     SSI.SSIENR = 0
     SSI.BAUDR = 4
 
-    var header : SAppHeader // no init here
-    header.signature = 0    // this is required to avoid DQ no-init check
+    var header : SAppHeader // no initialization to spare some code
+    MarkInit(header) // this is required to avoid DQ no-init check
     var address : uint = SELF_FLASHING_SPI_ADDR
     FlashRead(SSI, address, ^byte(%header), SizeOf(header))
     if header.signature == APP_HEADER_SIGNATURE:
