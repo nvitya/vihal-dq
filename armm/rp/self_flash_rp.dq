@@ -1,0 +1,220 @@
+/* This file is a part of the VIHAL project: https://github.com/nvitya/vihal
+ * Copyright (c) 2021 Viktor Nagy, nvitya
+ *
+ * This software is provided 'as-is', without any express or implied warranty.
+ * In no event will the authors be held liable for any damages arising from
+ * the use of this software. Permission is granted to anyone to use this
+ * software for any purpose, including commercial applications, and to alter
+ * it and redistribute it freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software. If you use this software in
+ *    a product, an acknowledgment in the product documentation would be
+ *    appreciated but is not required.
+ *
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.
+ *
+ * 3. This notice may not be removed or altered from any source distribution.
+ * --------------------------------------------------------------------------- */
+/*
+ *  file:     self_flashing_rp.cpp
+ *  brief:    RP2040 SPI Self Flashing
+ *  date:     2022-06-01
+ *  authors:  nvitya
+*/
+
+use ^/platform
+
+#if FirstBool(SPI_SELF_FLASHING, false)
+
+//use ^/core/self_flash_pre  reexport
+use ^/modules/spiflash
+
+func SelfFlashSpi(spiflash : OSpiFlash) -> bool ..
+
+
+implementation
+
+
+use ^/modules/spiflash
+use ^/modules/spiflash/spiflash_updater
+use ^/app_header
+use ^/hwclkcnt
+use print
+
+const SELFFLASH_BUFSIZE : uint = 256
+
+[[external]] var cold_entry      : uint  // linker symbol, only its address is valid
+[[external]] var __app_image_end : uint  // linker symbol, only its address is valid
+
+#if Defined(MCUSF_20)
+
+[[external]] var __bl_stage2_src : uint  // linker symbol, only its address is valid
+
+// CRC32 calculation algorithm identical to "rp_st2_crc.S" in the pico-bootrom repostitory
+
+func PicoBootRomCrc(data : ^byte, length : uint, seed : uint32) -> uint32:
+    result = seed
+    for i : uint = 0 count length:
+        result =xor= uint32(data[i]^) << 24
+        for bit : int = 0 count 8:
+            if (result & 0x80000000) <> 0:
+                result = (result << 1) xor 0x04C11DB7
+            else:
+                result <<= 1
+            endif
+        endfor
+    endfor
+endfunc
+
+// do self flashing using the flash writer
+func SelfFlashSpi(spiflash : OSpiFlash) -> bool:
+
+    var localbuf : [[align(8)]] [SELFFLASH_BUFSIZE] byte
+
+    // Using the flash writer to first compare the flash contents:
+    var flashupdater <- OSpiFlashUpdater(spiflash, %localbuf[0], SizeOf(localbuf))
+    var apph : SAppHeader
+
+    apph.signature = APP_HEADER_SIGNATURE
+    apph.addr_load = SELF_FLASHING_RAM_ADDR
+    apph.length = ((3 + uint(%__app_image_end) - SELF_FLASHING_RAM_ADDR) & 0x0FFFFFFC)
+    apph.addr_entry = uint(cold_entry)
+
+    PrintLn("Self-Flashing Main Code:")
+    PrintLn("  mem = {08X} -> flash = {08X}, len = {} ...", [SELF_FLASHING_RAM_ADDR, SELF_FLASHING_SPI_ADDR, apph.length])
+
+    var t0 : uint
+    var t1 : uint
+    t0 = ClockCnt()
+    if not flashupdater.UpdateFlash(SELF_FLASHING_SPI_ADDR, ^byte(SELF_FLASHING_RAM_ADDR), apph.length):
+        PrintLn("  ERROR!")
+        return false
+    endif
+    t1 = ClockCnt()
+    var clocksperus : uint = SystemCoreClock div 1000000
+    var ssize_k     : uint = flashupdater.sectorsize >> 10
+    PrintLn("  {} * {}k updated, {} * {}k matched, took {} us",
+        [ flashupdater.writecnt, ssize_k, flashupdater.samecnt, ssize_k, (t1 - t0) div clocksperus] )
+
+    var st2_source :? = ^byte(%__bl_stage2_src)
+    var st2_crc    :? = ^uint32(st2_source + 252)
+
+    // TRACE("Sencond stage addr=%08X, len=%u\r\n", , &__bl_stage2_len);
+
+    // now we are changing the image inserting the CRC at the last position !
+    st2_crc^ = PicoBootRomCrc(st2_source, 252, 0xFFFFFFFF)
+
+    // to debug it can be copied to the original place
+    // memcpy((void *)0x20041000, st2_source, 256);
+
+    PrintLn("Stage2 Loader...")
+    if not flashupdater.UpdateFlash(0x000000, st2_source, 256):
+        PrintLn("  ERROR!\r\n")
+        return false
+    endif
+    if flashupdater.writecnt <> 0:
+        PrintLn("  updated")
+    else:
+        PrintLn("  matched")
+    endif
+
+    return true
+endfunc
+
+#elif defined(MCUSF_23)
+
+var __stack : uint32
+
+var rp235x_boot_blocks : []uint32 = [0xffffded3, // block begin magic header
+    // IMAGE TYPE
+    (0
+    | (0x42 << 0) // TYPE(8): 0x42 = IMAGE_TYPE item
+    | (1 << 8) // SIZE(8): 1 = just one word
+    | (0x1021 << 16) // FLAGS(16): 0x1021 = ARM Executable, Secure , 0x1011 = ARM Executable, non-secure
+    ),
+    // LOAD_MAP item
+    (0
+    | (0x06 << 0) // TYPE(8) LOAD_MAP item
+    | (4 << 8) // SIZE(16): block size in words
+    | (0x81 << 24) // ITEMS(8): 1x items + Absolute SPI Flash Addressing,
+    ),
+    0x10000000 + SELF_FLASHING_SPI_ADDR, // Storage start address
+    SELF_FLASHING_RAM_ADDR, // Runtime start address
+    ((3 + unsigned(%__app_image_end)) & 0xFFFFFFFC), // Runtime end address
+    // ENTRY_POINT item
+    (0
+    | (0x44 << 0) // TYPE(8): 0x44 = ENTRY_POINT item
+    | (3 << 8) // SIZE(8): block size in words
+    | (0 << 16) // PAD(16): padding
+    ),
+    uint32_t(cold_entry), // Initial PC
+    uint32_t(%__stack), // Initial Stack
+    // ITEM_LAST
+    (0
+    | (0xFF << 0) // TYPE(8): ENTRY_POINT item
+    | ((4 + 3 + 1) << 8) // SIZE(16): sum of the sizes of the previous items
+    | (0 << 24) // PAD(8): just padding
+    ),
+    0x00000000, // block loop link to self = end of the block loop
+    0xab123579, // block end magic footer
+    // just padding
+    0xFFFFFFFF,
+    0xFFFFFFFF,
+    0xFFFFFFFF,
+    0xFFFFFFFF]
+
+// do self flashing using the flash writer
+func spi_self_flashing(spiflash : ^TSpiFlash) -> bool:
+    uint8_t localbuf[SELFFLASH_BUFSIZE] __attribute__((aligned(8)))
+
+    // Using the flash writer to first compare the flash contents:
+    TSpiFlashUpdater flashupdater(spiflash, localbuf, SizeOf(localbuf))
+    var apph : TAppHeader
+
+    // Application header is not strictly necessary
+
+    apph.signature = APP_HEADER_SIGNATURE
+    apph.addr_load = SELF_FLASHING_RAM_ADDR
+    apph.length = ((3 + unsigned(%__app_image_end) - unsigned(SELF_FLASHING_RAM_ADDR)) & 0x0FFFFFFC)
+    apph.addr_entry = unsigned(cold_entry)
+
+    TRACE("Self-Flashing Main Code:\r\n")
+    TRACE("  mem = %08X -> flash = %08X, len = %u ...\r\n", unsigned(SELF_FLASHING_RAM_ADDR), SELF_FLASHING_SPI_ADDR, apph.length)
+
+    var t0 : uint
+    var t1 : uint
+    t0 = CLOCKCNT
+    if not flashupdater.UpdateFlash(SELF_FLASHING_SPI_ADDR, ^uint8(SELF_FLASHING_RAM_ADDR), apph.length):
+        TRACE("  ERROR!\r\n")
+        return false
+    endif
+    t1 = CLOCKCNT
+    var clocksperus : uint = SystemCoreClock / 1000000
+    var ssize_k : uint = flashupdater.sectorsize >> 10
+    TRACE("  %u * %uk updated, %u * %uk matched, took %u us\r\n",
+        flashupdater.writecnt, ssize_k, flashupdater.samecnt, ssize_k, (t1 - t0) / clocksperus)
+
+    // write the boot-blocks into the first SPI Flash sector
+
+    TRACE("RP235x Boot Blocks: ")
+    if not flashupdater.UpdateFlash(0x000000, ^uint8(%rp235x_boot_blocks[0]), SizeOf(rp235x_boot_blocks)):
+        TRACE("ERROR!\r\n")
+        return false
+    endif
+    if flashupdater.writecnt:
+        TRACE("updated\r\n")
+    else:
+        TRACE("matched\r\n")
+    endif
+
+    return true
+endfunc
+
+#else
+    #error "SPI Self-Flashing: Unhandled RP MCU family"
+#endif
+
+
+#endif // SPI_SELF_FLASHING

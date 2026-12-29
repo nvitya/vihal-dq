@@ -8,7 +8,7 @@ use ^/platform
 
     use ^/core/hwspi_pre  reexport
 
-    #warning "hwdma is not implemented"
+    #warning "hwspi is not implemented"
 
     object OHwSpi_impl(OHwSpi_pre):
     public  // mandatory

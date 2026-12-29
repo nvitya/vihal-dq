@@ -1,0 +1,118 @@
+
+use ./spiflash
+
+object OSpiFlashUpdater:
+public
+    spiflash         : OSpiFlash
+    bufptr           : ^byte
+    buflen           : uint
+
+    sectorsize       : uint = 4096  // by default, it will be 64k if the flash does not support it
+
+    erased           : bool = true
+
+    samecnt          : uint = 0
+    erasecnt         : uint = 0
+    writecnt         : uint = 0
+
+    func *Create(aspiflash : OSpiFlash, abufptr : ^byte, abuflen : uint) ..
+
+    func FlashSectorDiffer(asectoraddr : uint, sectorlen : uint, memptr : ^byte) -> bool ..  // address and length alignment of 4 bytes are required
+    func UpdateFlash(aflashaddr : uint, asrc : ^byte, alen : uint) -> bool ..  // the flash address must begin on sector boundary !
+endobject
+
+
+implementation
+
+
+func OSpiFlashUpdater.*Create(aspiflash : OSpiFlash, abufptr : ^byte, abuflen : uint):
+    spiflash = aspiflash
+    bufptr = abufptr
+    buflen = abuflen
+    if spiflash <> nil  and not spiflash.has4kerase:
+        sectorsize = 65536
+    endif
+endfunc
+
+func OSpiFlashUpdater.FlashSectorDiffer(asectoraddr : uint, sectorlen : uint, memptr : ^byte) -> bool:
+    erased = true
+
+    var differ : bool = false
+    var remaining : uint = sectorlen
+    var faddr : uint = asectoraddr
+
+    while remaining > 0:
+        var chunksize : uint = remaining
+        if chunksize > buflen:
+            chunksize = buflen
+        endif
+
+        spiflash.StartReadMem(faddr, bufptr, chunksize)
+        spiflash.WaitForComplete()
+
+        // compare memory
+
+        var mdp32  :? = ^uint32(memptr)
+        var fdp32  :? = ^uint32(bufptr[0])
+        var endptr :? = ^uint32(bufptr[chunksize])
+
+        while fdp32 < endptr:
+            if fdp32^ <> 0xFFFFFFFF:
+                erased = false
+            endif
+
+            if fdp32^ <> mdp32^:
+                differ = true  // do not break for complete the erased check!
+            endif
+
+            ++fdp32
+            ++mdp32
+        endwhile
+
+        faddr     += chunksize
+        memptr    += chunksize
+        remaining -= chunksize
+    endwhile
+
+    return differ
+endfunc
+
+func OSpiFlashUpdater.UpdateFlash(aflashaddr : uint, asrc : ^byte, alen : uint) -> bool:
+    if not spiflash.initialized:
+        return false
+    endif
+
+    erasecnt = 0
+    writecnt = 0
+    samecnt = 0
+
+    var faddr : uint = aflashaddr
+    var srcptr : ^uint8 = asrc
+    var remaining : uint = alen
+
+    while remaining > 0:
+        var chunksize : uint = remaining
+        if chunksize > sectorsize:
+            chunksize = sectorsize
+        endif
+
+        if FlashSectorDiffer(faddr, chunksize, srcptr):
+            if not erased:
+                spiflash.StartEraseMem(faddr, chunksize)
+                spiflash.WaitForComplete()
+                ++erasecnt
+            endif
+            spiflash.StartWriteMem(faddr, srcptr, chunksize)
+            spiflash.WaitForComplete()
+            ++writecnt
+        else:
+            ++samecnt
+        endif
+
+        faddr += chunksize
+        srcptr += chunksize
+        remaining -= chunksize
+    endwhile
+
+    return true
+endfunc

@@ -1,0 +1,13 @@
+
+const APP_HEADER_SIGNATURE : uint = 0xAA559966
+
+struct SAppHeader:
+    signature  : uint32
+    length     : uint32
+    addr_load  : uint32
+    addr_entry : uint32
+    customdata : uint32
+    compid     : uint32   // compatibility id (optional)
+    csum_body  : uint32   // body checksum (optional)
+    csum_head  : uint32   // header checksum (optional)
+endstruct

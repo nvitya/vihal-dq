@@ -13,5 +13,7 @@ const HWDMACHANNEL_IMPL : rostr = "\{HWIMPL_ROOT}/hwdma_rp"
   const HWQSPI_IMPL : rostr = "\{HWIMPL_ROOT}/hwqspi_rp_qmi"
 #endif
 
+const SELF_FLASH_IMPL : rostr = "\{HWIMPL_ROOT}/self_flash_rp"
+
 // finish the vihal configuration with the platform
 #include "../armm_platform.dqi"

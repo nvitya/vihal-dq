@@ -1,0 +1,13 @@
+use ^/platform
+
+#ifdef SELF_FLASH_IMPL
+
+    use {SELF_FLASH_IMPL}   reexport
+
+#else  // default / dummy implementation
+
+    // no dummy implementation, let it land in compile error
+
+#endif
+
+

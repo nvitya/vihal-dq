@@ -6,12 +6,18 @@
   #include "./_20/rp2040.dqi"
   const MAX_CLOCK_SPEED : uint = 132000000
 
+  const SELF_FLASHING_SPI_ADDR : uint =   0x001000
+  const SELF_FLASHING_RAM_ADDR : uint = 0x21000000
+
 #elifdef MCU_RP2350
 
   #define CPU_ARM_M33
   #define MCUSF_23
   #include "./_23/rp2350.dqi"
   const MAX_CLOCK_SPEED : uint = 150000000
+
+  const SELF_FLASHING_SPI_ADDR : uint =   0x001000
+  const SELF_FLASHING_RAM_ADDR : uint = 0x20000000
 
 #else
 
